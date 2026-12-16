@@ -42,6 +42,16 @@ final class Configuration implements ConfigurationInterface
                     ->scalarPrototype()->cannotBeEmpty()->end()
                     ->defaultValue([])
                 ->end()
+                ->arrayNode('keys')
+                    ->info('Further current keys, by name, for fields that encrypt with a key of their own. Decryption finds every key by its ID.')
+                    ->useAttributeAsKey('name')
+                    ->arrayPrototype()
+                        ->children()
+                            ->scalarNode('encrypt_key')->defaultNull()->info('Required unless "key_provider_service" resolves the key ID.')->end()
+                            ->scalarNode('key_id')->isRequired()->cannotBeEmpty()->end()
+                        ->end()
+                    ->end()
+                ->end()
                 ->scalarNode('blind_index_key')
                     ->defaultValue(null)
                     ->info('Required only when an entity maps a blind index. Must differ from "encrypt_key".')
@@ -54,6 +64,14 @@ final class Configuration implements ConfigurationInterface
                 ->booleanNode('verify_associated_data')
                     ->defaultTrue()
                     ->info('Require a ciphertext to be read from the field it was written to. Disable only while renaming a field, then rotate.')
+                ->end()
+                ->booleanNode('allow_plaintext')
+                    ->defaultTrue()
+                    ->info('Read stored values that are not ciphertext as they are. Disable once "encrypt:database encrypt" has run, so planted plaintext is refused.')
+                ->end()
+                ->booleanNode('derive_value_keys')
+                    ->defaultFalse()
+                    ->info('Encrypt every value under its own HKDF-derived key, lifting the AES-GCM limit of about 2^32 values per key. Version 2.0 cannot read these values, so enable it only once every instance runs 2.1 or later.')
                 ->end()
                 ->scalarNode('listener_class')
                     ->defaultValue(DoctrineEncryptListener::class)
@@ -96,8 +114,24 @@ final class Configuration implements ConfigurationInterface
                 ->thenInvalid('Configure either "encrypt_key" or "key_provider_service".')
             ->end()
             ->validate()
-                ->ifTrue(static fn (array $config): bool => !empty($config['blind_index_key']) && $config['blind_index_key'] === $config['encrypt_key'])
-                ->thenInvalid('The "blind_index_key" must differ from "encrypt_key". Reusing one key for AES and HMAC is unsafe.')
+                ->ifTrue(static fn (array $config): bool => !empty($config['blind_index_key']) && in_array($config['blind_index_key'], [$config['encrypt_key'], ...array_column($config['keys'], 'encrypt_key')], true))
+                ->thenInvalid('The "blind_index_key" must differ from "encrypt_key" and every named key. Reusing one key for AES and HMAC is unsafe.')
+            ->end()
+            ->validate()
+                ->always(static function (array $config): array {
+                    $keyIds = [$config['key_id'] => true] + $config['decryption_keys'];
+                    foreach ($config['keys'] as $name => $key) {
+                        if (isset($keyIds[$key['key_id']])) {
+                            throw new \InvalidArgumentException(sprintf('The key ID "%s" of the named key "%s" is already used. Every key needs its own ID.', $key['key_id'], $name));
+                        }
+                        if (empty($key['encrypt_key']) && empty($config['key_provider_service'])) {
+                            throw new \InvalidArgumentException(sprintf('The named key "%s" needs an "encrypt_key" unless "key_provider_service" is set.', $name));
+                        }
+                        $keyIds[$key['key_id']] = true;
+                    }
+
+                    return $config;
+                })
             ->end()
         ;
     }

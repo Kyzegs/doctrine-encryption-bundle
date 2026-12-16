@@ -32,7 +32,7 @@ final readonly class EncryptEventListener
     /**
      * Use an Encrypt even to encrypt a value.
      */
-    public function encrypt(EncryptEventInterface $event): EncryptEventInterface
+    public function encrypt(#[\SensitiveParameter] EncryptEventInterface $event): EncryptEventInterface
     {
         $value = $event->getValue();
 

@@ -37,13 +37,33 @@ final class EncryptedJsonCodecTest extends TestCase
         yield 'empty' => [[]];
     }
 
-    public function testLeavesPlaintextAndExistingEncryptedWrapperUnchanged(): void
+    public function testLeavesPlaintextUnchanged(): void
     {
         $plaintext = ['__doctrine_encrypted' => ['user' => 'value'], 'other' => true];
         self::assertSame($plaintext, $this->codec->decrypt($plaintext, 'metadata', 'Record:metadata'));
+    }
 
-        $encrypted = $this->codec->encrypt(['secret' => 'value'], 'metadata', 'Record:metadata');
-        self::assertSame($encrypted, $this->codec->encrypt($encrypted, 'metadata', 'Record:metadata'));
+    public function testEncryptedWrapperSubmittedAsPlaintextIsEncryptedAgain(): void
+    {
+        $leaked = $this->codec->encrypt(['secret' => 'value'], 'metadata', 'Record:metadata');
+
+        $encrypted = $this->codec->encrypt($leaked, 'metadata', 'Record:metadata');
+
+        self::assertNotSame($leaked, $encrypted);
+        self::assertSame($leaked, $this->codec->decrypt($encrypted, 'metadata', 'Record:metadata'));
+    }
+
+    public function testStrictModeRefusesPlaintextArrays(): void
+    {
+        $codec = new EncryptedJsonCodec(new JsonTestEncryptor(), false);
+        $encrypted = $codec->encrypt(['secret' => 'value'], 'metadata', 'Record:metadata');
+
+        self::assertSame(['secret' => 'value'], $codec->decrypt($encrypted, 'metadata', 'Record:metadata'));
+        self::assertNull($codec->decrypt(null, 'metadata', 'Record:metadata'));
+
+        $this->expectException(EncryptException::class);
+        $this->expectExceptionMessage('plaintext is refused');
+        $codec->decrypt(['secret' => 'value'], 'metadata', 'Record:metadata');
     }
 
     public function testWrapperKeyOrderIsIrrelevant(): void

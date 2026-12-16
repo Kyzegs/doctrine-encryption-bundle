@@ -7,9 +7,14 @@ namespace Kyzegs\DoctrineEncryptionBundle\Tests\Integration;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use Doctrine\Persistence\ManagerRegistry;
+use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexQueryHelper;
 use Kyzegs\DoctrineEncryptionBundle\Command\EncryptDatabaseCommand;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesGcmEncryptor;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
+use Kyzegs\DoctrineEncryptionBundle\Key\StaticKeyProvider;
+use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedContact;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedRecord;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\InheritedContact;
@@ -18,6 +23,7 @@ use Kyzegs\DoctrineEncryptionBundle\Twig\EncryptExtension;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
+use Symfony\Component\EventDispatcher\EventDispatcher;
 use Symfony\Component\HttpKernel\KernelInterface;
 
 final class DoctrineEncryptionTest extends KernelTestCase
@@ -218,6 +224,64 @@ final class DoctrineEncryptionTest extends KernelTestCase
         self::assertStringStartsWith('SSEB1:gcm:integration:', $embeddedEncrypted);
     }
 
+    public function testDatabaseCommandEncryptLeavesExistingCiphertextUntouched(): void
+    {
+        $record = new EncryptedRecord();
+        $record->secret = 'Already Encrypted';
+        $record->mappedSecret = 'Mapped Secret';
+        $record->contact = new EncryptedContact('Embedded Secret');
+        $record->metadata = ['already' => 'encrypted'];
+        $this->entityManager->persist($record);
+        $this->entityManager->flush();
+
+        $connection = $this->entityManager->getConnection();
+        $before = $connection->fetchAssociative('SELECT * FROM encrypted_record WHERE id = ?', [$record->id]);
+
+        $command = self::getContainer()->get(EncryptDatabaseCommand::class);
+        self::assertInstanceOf(EncryptDatabaseCommand::class, $command);
+        self::assertSame(Command::SUCCESS, (new CommandTester($command))->execute(['direction' => 'encrypt', '--force' => true]));
+
+        self::assertSame($before, $connection->fetchAssociative('SELECT * FROM encrypted_record WHERE id = ?', [$record->id]));
+    }
+
+    public function testDatabaseCommandEncryptsPlaintextInStrictMode(): void
+    {
+        $record = new EncryptedRecord();
+        $record->secret = 'Strict Secret';
+        $record->mappedSecret = 'Strict Mapped Secret';
+        $record->contact = new EncryptedContact('Strict Embedded Secret');
+        $record->metadata = ['strict' => true];
+        $this->entityManager->persist($record);
+        $this->entityManager->flush();
+
+        $command = self::getContainer()->get(EncryptDatabaseCommand::class);
+        self::assertInstanceOf(EncryptDatabaseCommand::class, $command);
+        self::assertSame(Command::SUCCESS, (new CommandTester($command))->execute(['direction' => 'decrypt', '--force' => true]));
+
+        // One value stays encrypted, so the strict run meets both kinds.
+        $strictEncryptor = $this->strictEncryptor();
+        $encryptedMappedSecret = $strictEncryptor->encrypt('Strict Mapped Secret', 'mappedSecret');
+        $connection = $this->entityManager->getConnection();
+        $connection->update('encrypted_record', ['mapped_secret' => $encryptedMappedSecret], ['id' => $record->id]);
+
+        $registry = self::getContainer()->get('doctrine');
+        self::assertInstanceOf(ManagerRegistry::class, $registry);
+        $strictCommand = new EncryptDatabaseCommand(
+            $strictEncryptor,
+            $registry,
+            new EncryptedFieldMetadataProvider([Encrypted::class]),
+            new EncryptedJsonCodec($strictEncryptor, false),
+        );
+        self::assertSame(Command::SUCCESS, (new CommandTester($strictCommand))->execute(['direction' => 'encrypt', '--force' => true]));
+
+        $row = $connection->fetchAssociative('SELECT secret_value, mapped_secret, contact_token, metadata FROM encrypted_record WHERE id = ?', [$record->id]);
+        self::assertIsArray($row);
+        self::assertSame($encryptedMappedSecret, $row['mapped_secret']);
+        self::assertSame('Strict Secret', $strictEncryptor->decrypt($row['secret_value'], 'secret'));
+        self::assertSame('Strict Embedded Secret', $strictEncryptor->decrypt($row['contact_token'], 'contact.token'));
+        self::assertSame(['strict' => true], (new EncryptedJsonCodec($strictEncryptor, false))->decrypt(json_decode($row['metadata'], true, 512, \JSON_THROW_ON_ERROR), 'metadata', 'metadata'));
+    }
+
     public function testDatabaseCommandDryRunSurfacesUnreadableCiphertextWithoutWriting(): void
     {
         $record = new EncryptedRecord();
@@ -350,5 +414,14 @@ final class DoctrineEncryptionTest extends KernelTestCase
 
         self::assertInstanceOf(EncryptExtension::class, $extension);
         self::assertSame('plain text', $extension->decryptFilter('plain text'));
+    }
+
+    private function strictEncryptor(): AesGcmEncryptor
+    {
+        $encryptor = new AesGcmEncryptor(new EventDispatcher());
+        $encryptor->setKeyProvider(new StaticKeyProvider('YBmNcBGfrZoayB+V254wdYa/abvxSUWJsjCtlMc1tRI=', 'integration'));
+        $encryptor->setPlaintextAllowed(false);
+
+        return $encryptor;
     }
 }

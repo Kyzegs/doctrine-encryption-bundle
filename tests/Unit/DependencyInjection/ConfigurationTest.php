@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Kyzegs\DoctrineEncryptionBundle\Tests\Unit\DependencyInjection;
 
 use Kyzegs\DoctrineEncryptionBundle\DependencyInjection\Configuration;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\Config\Definition\Processor;
@@ -12,6 +13,8 @@ use Symfony\Component\Config\Definition\Processor;
 final class ConfigurationTest extends TestCase
 {
     private const ENCRYPT_KEY = 'YBmNcBGfrZoayB+V254wdYa/abvxSUWJsjCtlMc1tRI=';
+    private const MEDICAL_KEY = 'TU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU0=';
+    private const OTHER_KEY = 'QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=';
 
     public function testDistinctKeysAreAccepted(): void
     {
@@ -23,6 +26,60 @@ final class ConfigurationTest extends TestCase
         self::assertSame('a-distinct-blind-index-key', $config['blind_index_key']);
         self::assertFalse($config['allow_legacy_cbc']);
         self::assertTrue($config['verify_associated_data']);
+        self::assertTrue($config['allow_plaintext']);
+        self::assertFalse($config['derive_value_keys']);
+        self::assertSame([], $config['keys']);
+    }
+
+    public function testNamedKeysAreAccepted(): void
+    {
+        $config = $this->process([
+            'encrypt_key' => self::ENCRYPT_KEY,
+            'key_id' => '2026',
+            'decryption_keys' => ['2025' => self::OTHER_KEY],
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+        ]);
+
+        self::assertSame(['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']], $config['keys']);
+    }
+
+    public function testNamedKeyMaySkipItsKeyWhenAProviderResolvesIt(): void
+    {
+        $config = $this->process([
+            'key_provider_service' => 'app.key_provider',
+            'keys' => ['medical' => ['key_id' => 'medical-2026']],
+        ]);
+
+        self::assertNull($config['keys']['medical']['encrypt_key']);
+    }
+
+    /** @param array<string, mixed> $config */
+    #[DataProvider('invalidNamedKeys')]
+    public function testInvalidNamedKeysAreRejected(array $config, string $message): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage($message);
+
+        $this->process($config + ['encrypt_key' => self::ENCRYPT_KEY, 'key_id' => '2026']);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> */
+    public static function invalidNamedKeys(): iterable
+    {
+        yield 'missing key' => [['keys' => ['medical' => ['key_id' => 'medical-2026']]], 'named key "medical" needs an "encrypt_key"'];
+        yield 'same ID as the default key' => [['keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => '2026']]], 'key ID "2026" of the named key "medical" is already used'];
+        yield 'same ID as a decryption key' => [[
+            'decryption_keys' => ['2025' => self::OTHER_KEY],
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => '2025']],
+        ], 'key ID "2025" of the named key "medical" is already used'];
+        yield 'same ID as another named key' => [['keys' => [
+            'medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'shared'],
+            'billing' => ['encrypt_key' => self::OTHER_KEY, 'key_id' => 'shared'],
+        ]], 'key ID "shared" of the named key "billing" is already used'];
+        yield 'blind index key reusing a named key' => [[
+            'blind_index_key' => self::MEDICAL_KEY,
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+        ], 'must differ from "encrypt_key" and every named key'];
     }
 
     public function testBlindIndexKeyIsOptionalForApplicationsWithoutBlindIndexes(): void

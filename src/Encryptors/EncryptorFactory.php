@@ -27,8 +27,10 @@ final readonly class EncryptorFactory
      * @param string|null $encryptorClass        the desired encryptor, defaults to OpenSSL, but can be overridden by passing a classname
      * @param bool        $allowLegacyCbc        whether unauthenticated AES-CBC ciphertext may still be read
      * @param bool        $verifyAssociatedData  whether a ciphertext must be read from the column it was written to
+     * @param bool        $allowPlaintext        whether a stored value that is not ciphertext is read as it is
+     * @param bool        $deriveValueKeys       whether every value is encrypted under its own HKDF-derived key
      */
-    public function createService(?string $encryptKey = null, ?string $defaultAssociatedData = null, ?string $encryptorClass = self::SUPPORTED_EXTENSION_OPENSSL, bool $allowLegacyCbc = false, bool $verifyAssociatedData = true): EncryptorInterface
+    public function createService(#[\SensitiveParameter] ?string $encryptKey = null, ?string $defaultAssociatedData = null, ?string $encryptorClass = self::SUPPORTED_EXTENSION_OPENSSL, bool $allowLegacyCbc = false, bool $verifyAssociatedData = true, bool $allowPlaintext = true, bool $deriveValueKeys = false): EncryptorInterface
     {
         $encryptor = new $encryptorClass($this->dispatcher);
         if (!$encryptor instanceof EncryptorInterface) {
@@ -58,6 +60,14 @@ final readonly class EncryptorFactory
 
         if (method_exists($encryptor, 'setAssociatedDataVerified')) {
             $encryptor->setAssociatedDataVerified($verifyAssociatedData);
+        }
+
+        if (method_exists($encryptor, 'setPlaintextAllowed')) {
+            $encryptor->setPlaintextAllowed($allowPlaintext);
+        }
+
+        if (method_exists($encryptor, 'setValueKeysDerived')) {
+            $encryptor->setValueKeysDerived($deriveValueKeys);
         }
 
         return $encryptor;

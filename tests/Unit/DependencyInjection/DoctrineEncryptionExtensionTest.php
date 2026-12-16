@@ -1,0 +1,104 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Kyzegs\DoctrineEncryptionBundle\Tests\Unit\DependencyInjection;
+
+use Kyzegs\DoctrineEncryptionBundle\DependencyInjection\DoctrineEncryptionExtension;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesCbcEncryptor;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorRegistry;
+use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
+use PHPUnit\Framework\TestCase;
+use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\EventDispatcher\EventDispatcher;
+
+final class DoctrineEncryptionExtensionTest extends TestCase
+{
+    private const ENCRYPT_KEY = 'YBmNcBGfrZoayB+V254wdYa/abvxSUWJsjCtlMc1tRI=';
+    private const MEDICAL_KEY = 'TU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU0=';
+
+    public function testRegistryEncryptsWithANamedKeyThatTheDefaultEncryptorDecrypts(): void
+    {
+        $registry = $this->service(EncryptorRegistry::class, [
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+        ]);
+
+        $ciphertext = $registry->get('medical')->encrypt('diagnosis', 'notes');
+        self::assertIsString($ciphertext);
+        self::assertStringStartsWith('SSEB1:gcm:medical-2026:', $ciphertext);
+        self::assertSame('diagnosis', $registry->get()->decrypt($ciphertext, 'notes'));
+        self::assertStringStartsWith('SSEB1:gcm:2026:', (string) $registry->get()->encrypt('other', 'notes'));
+    }
+
+    public function testRegistryNamesTheConfiguredKeysForAnUnknownOne(): void
+    {
+        $registry = $this->service(EncryptorRegistry::class, [
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+        ]);
+
+        $this->expectException(EncryptException::class);
+        $this->expectExceptionMessage('No encryption key is named "billing". Configured names: "medical".');
+        $registry->get('billing');
+    }
+
+    public function testRegistryRefusesANamedKeyForAnEncryptorWithoutKeyIds(): void
+    {
+        $registry = $this->service(EncryptorRegistry::class, [
+            'encryptor_class' => AesCbcEncryptor::class,
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+        ]);
+
+        self::assertInstanceOf(AesCbcEncryptor::class, $registry->get());
+
+        $this->expectException(EncryptException::class);
+        $this->expectExceptionMessage('has no withKeyId() method');
+        $registry->get('medical');
+    }
+
+    public function testStrictModeReachesTheEncryptorAndTheJsonCodec(): void
+    {
+        $encryptor = $this->service(EncryptorInterface::class, ['allow_plaintext' => false]);
+        $codec = $this->service(EncryptedJsonCodec::class, ['allow_plaintext' => false]);
+
+        try {
+            $encryptor->decrypt('plain text');
+            self::fail('Plaintext must be refused.');
+        } catch (EncryptException) {
+        }
+
+        $this->expectException(EncryptException::class);
+        $codec->decrypt(['plain' => 'array'], 'metadata', 'Record:metadata');
+    }
+
+    public function testDerivedValueKeysReachTheEncryptor(): void
+    {
+        $encryptor = $this->service(EncryptorInterface::class, ['derive_value_keys' => true]);
+
+        self::assertStringStartsWith('SSEB1:gcm-hkdf:2026:', (string) $encryptor->encrypt('secret', 'notes'));
+    }
+
+    /**
+     * @template T of object
+     *
+     * @param class-string<T>      $id
+     * @param array<string, mixed> $config
+     *
+     * @return T
+     */
+    private function service(string $id, array $config): object
+    {
+        $container = new ContainerBuilder();
+        $container->register('event_dispatcher', EventDispatcher::class);
+        $container->register('doctrine')->setSynthetic(true);
+        (new DoctrineEncryptionExtension())->load([$config + ['encrypt_key' => self::ENCRYPT_KEY, 'key_id' => '2026', 'enable_twig' => false]], $container);
+        $container->getDefinition($id)->setPublic(true);
+        $container->compile();
+
+        $service = $container->get($id);
+        self::assertInstanceOf($id, $service);
+
+        return $service;
+    }
+}

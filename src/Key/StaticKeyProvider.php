@@ -15,9 +15,9 @@ final class StaticKeyProvider implements KeyProviderInterface
      * @param array<array-key, string> $decryptionKeys Base64-encoded keys indexed by key ID
      */
     public function __construct(
-        string $currentKey,
+        #[\SensitiveParameter] string $currentKey,
         private readonly string $currentKeyId = 'default',
-        array $decryptionKeys = [],
+        #[\SensitiveParameter] array $decryptionKeys = [],
     ) {
         $this->assertKeyId($currentKeyId);
 
@@ -56,7 +56,7 @@ final class StaticKeyProvider implements KeyProviderInterface
         }
     }
 
-    private function decodeKey(string $encodedKey, string $keyId): string
+    private function decodeKey(#[\SensitiveParameter] string $encodedKey, string $keyId): string
     {
         $key = base64_decode($encodedKey, true);
 

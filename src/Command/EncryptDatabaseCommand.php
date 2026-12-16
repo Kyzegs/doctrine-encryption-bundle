@@ -9,6 +9,7 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\Persistence\ManagerRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\CiphertextEnvelope;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
@@ -224,7 +225,7 @@ final class EncryptDatabaseCommand extends Command
             $newValue = Encrypted::FORMAT_JSON === $mapping->format
                 ? $this->transformJsonValue($value, $mapping->field, $operation)
                 : match ($operation) {
-                    DatabaseOperation::ENCRYPT => $this->encryptor->encrypt($value, $mapping->field),
+                    DatabaseOperation::ENCRYPT => is_string($value) && CiphertextEnvelope::looksLikeCiphertext($value) ? $value : $this->encryptor->encrypt($value, $mapping->field),
                     DatabaseOperation::DECRYPT => $this->encryptor->decrypt($value, $mapping->field),
                     DatabaseOperation::ROTATE => $this->encryptor->encrypt($this->encryptor->decrypt($value, $mapping->field), $mapping->field),
                 };
@@ -258,7 +259,7 @@ final class EncryptDatabaseCommand extends Command
         $context = sprintf('database field "%s"', $field);
         $decoded = $this->encryptedJsonCodec->decodeJson($value, $context);
         $transformed = match ($operation) {
-            DatabaseOperation::ENCRYPT => $this->encryptedJsonCodec->encrypt($decoded, $field, $context),
+            DatabaseOperation::ENCRYPT => $this->encryptedJsonCodec->isEncryptedWrapper($decoded) ? $decoded : $this->encryptedJsonCodec->encrypt($decoded, $field, $context),
             DatabaseOperation::DECRYPT => $this->encryptedJsonCodec->decrypt($decoded, $field, $context),
             DatabaseOperation::ROTATE => $this->encryptedJsonCodec->encrypt($this->encryptedJsonCodec->decrypt($decoded, $field, $context), $field, $context),
         };

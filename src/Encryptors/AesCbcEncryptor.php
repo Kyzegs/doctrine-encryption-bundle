@@ -29,7 +29,7 @@ class AesCbcEncryptor implements EncryptorInterface, KeyProviderAwareInterface, 
     }
 
     /** @deprecated Inject a KeyProviderInterface and call setKeyProvider() instead. */
-    public function setSecretKey(string $secretKey): void
+    public function setSecretKey(#[\SensitiveParameter] string $secretKey): void
     {
         $this->secretKey = $secretKey;
     }
@@ -39,14 +39,10 @@ class AesCbcEncryptor implements EncryptorInterface, KeyProviderAwareInterface, 
         $this->keyProvider = $keyProvider;
     }
 
-    public function encrypt(?string $data, ?string $columnName = null): ?string
+    public function encrypt(#[\SensitiveParameter] ?string $data, ?string $columnName = null): ?string
     {
         if (null === $data) {
             return null;
-        }
-
-        if (CiphertextEnvelope::looksLikeCiphertext($data)) {
-            return $data;
         }
 
         $keyId = $this->keyProvider?->currentKeyId() ?? 'default';
@@ -125,7 +121,7 @@ class AesCbcEncryptor implements EncryptorInterface, KeyProviderAwareInterface, 
         return $key;
     }
 
-    private function validateKey(string $key): string
+    private function validateKey(#[\SensitiveParameter] string $key): string
     {
         if (32 !== strlen($key)) {
             throw new EncryptException('Key providers must return a 256-bit binary encryption key.');
