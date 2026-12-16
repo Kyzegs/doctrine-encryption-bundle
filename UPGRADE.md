@@ -31,12 +31,15 @@ tables of the same name in different schemas could be processed together; check 
   change.
 - A blind index is recomputed when its source field changes, and on any other flush a missing (null) hash is
   filled in. An existing hash is never replaced while its source is unchanged; run `encrypt:blind-index` to
-  refresh hashes, also after a key or name change.
+  refresh hashes, also after a key or name change. A missing hash is filled in on the next update of the entity, so
+  if the index column is unique and another row already has that value, that flush fails with a unique violation.
+  Run `encrypt:blind-index` first to find such duplicates.
 - `BlindIndexQueryHelper::criteria()` returns a list of hashes (an `IN`) only while `retired_blind_index_keys` are
   configured. Without them it returns one hash per field, as before.
 - `encrypt:database` also covers `encrypted_text` columns, skips values that are already current, locks the rows of
   each batch, and needs `doctrine/dbal` 3.8 (now required). It also supports association identifiers, and `decrypt`
-  stops on a value that a text column cannot hold instead of writing it.
+  stops on a value that a text column cannot hold instead of writing it. It needs the tables of entities with
+  `encrypted_text` columns to exist, and `decrypt` decrypts those columns too.
 - `encrypt:database` refuses `encrypt`, `decrypt` and `rotate` when, in one single-table hierarchy, a column is
   encrypted in one class and mapped unencrypted in another. 2.0 encrypted the rows of the unencrypted class.
   Map the column alike in the whole hierarchy. `status` still works.

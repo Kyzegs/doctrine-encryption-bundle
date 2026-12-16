@@ -1,9 +1,11 @@
 # Changelog
 
-## 2.1.0 (unreleased) Named keys, binding, encrypted types, KMS and a safer encrypt:database
+## 2.1.0 (2026-12-16) Named keys, binding, encrypted types, KMS and a safer encrypt:database
 
 Most installations need no change; see [UPGRADE.md](UPGRADE.md#upgrading-from-20-to-21) for the behaviour that
-changes. If you ran `encrypt:database` on 2.0, read the three `encrypt:database` fixes below and check your data.
+changes. Check two things first: code that calls an encryptor's `encrypt()` directly on values that may already be
+encrypted (it now encrypts them again, without an error), and Doctrine types named `encrypted_*` that the application
+registers in code. If you ran `encrypt:database` on 2.0, read the three `encrypt:database` fixes below and check your data.
 
 Security fixes:
 
