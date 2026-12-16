@@ -37,6 +37,13 @@ jobs:
             orm: '^3.6'
             doctrine_bundle: '^2.18'
             composer_flags: ''
+          # symfony/key-management 8.2 needs PHP 8.4.1 or newer and is experimental.
+          - php: '8.5'
+            symfony: '8.2.*'
+            orm: '^3.6'
+            doctrine_bundle: '^3.0'
+            composer_flags: ''
+            key_management: true
 
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +57,10 @@ jobs:
 
       - name: Select dependency versions
         run: composer require --no-update "doctrine/orm:${{ matrix.orm }}" "doctrine/doctrine-bundle:${{ matrix.doctrine_bundle }}"
+
+      - name: Install symfony/key-management
+        if: matrix.key_management
+        run: composer require --dev --no-update "symfony/key-management:^8.2"
 
       - name: Install dependencies
         env:

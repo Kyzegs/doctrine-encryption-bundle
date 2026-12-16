@@ -1,5 +1,64 @@
 # Changelog
 
+## 2.1.0 (unreleased) Named keys, binding, encrypted types, KMS and a safer encrypt:database
+
+Most installations need no change; see [UPGRADE.md](UPGRADE.md#upgrading-from-20-to-21) for the behaviour that
+changes. If you ran `encrypt:database` on 2.0, read the three `encrypt:database` fixes below and check your data.
+
+Security fixes:
+
+- Always encrypt input. `encrypt()` returned anything shaped like ciphertext unchanged, so a user submitting a
+  leaked ciphertext for the same field had it stored verbatim and later decrypted back to them. Both encryptors
+  and the JSON codec now always encrypt; only `encrypt:database` skips values that already are ciphertext.
+- Fix `encrypt:database` skipping rows. It paged with an offset, so every row deleted during a run made it skip
+  the next one. Rows can be left unencrypted, or under a key you later removed after `rotate`. It pages by
+  identifier now.
+- Fix `encrypt:database` overwriting concurrent writes. It wrote back the value it had read earlier, discarding
+  what the application had saved meanwhile. Each batch is now read and written in one transaction with its rows
+  locked (`SELECT ... FOR UPDATE`; SQLite has no row locks). `--dry-run` opens no transaction and takes no locks.
+- Fix `encrypt:database` ignoring mapped schemas. Tables of the same name in two schemas were merged into one,
+  and unquoted mixed-case names were not found on PostgreSQL. Names now come from the ORM's quote strategy.
+- Keep key and plaintext parameters out of stack traces by marking them `#[\SensitiveParameter]`.
+
+Other fixes:
+
+- Fix a flush that failed after `onFlush` leaving ciphertext in the entity, which persisting it again encrypted
+  a second time. The plaintext is put back at once, unless the application changed the value.
+- Fix `encrypt:database` encrypting the rows of a class that maps a column unencrypted, in a single-table hierarchy
+  where another class encrypts it. It now refuses `encrypt`, `decrypt` and `rotate` for such a mapping; `status` still works.
+- Make `encrypted_text` and the encrypted types work with `encryptor_service`; `encrypted_text` was broken there in 2.0.
+- Keep every column when two subclasses map one field name to different columns in `encrypt:database`.
+- Rotate only values that change, so an interrupted `rotate` resumes where it stopped.
+- Walk a class hierarchy once in `encrypt:blind-index`, and use the blind indexes each subclass maps.
+- Accept an integer `key_id` written in YAML, and check `retired_blind_index_keys` against named keys too.
+
+Features:
+
+- Add `encrypted_<type>` Doctrine types for every built-in type, such as `encrypted_date_immutable`, and a `types`
+  option for further ones with a named key or a context of their own. Existing plaintext rows keep loading while
+  `allow_plaintext` is true. `encrypted_text` is now processed by `encrypt:database`, and the README no longer says it lacks blind indexes, which it always supported;
+  on DBAL 3 with PostgreSQL it carries a column comment so schema diffs recognise it.
+- Add `keys`, named encryption keys, selected with `#[Encrypted(key: ...)]` or the `encrypted_key` mapping option.
+- Add `#[Encrypted(bind: ...)]` and the `encrypted_bind` mapping option. A ciphertext can be bound to its table
+  (`BIND_TABLE`) or its row (`BIND_ROW`), as well as its field (`BIND_FIELD`, the default). Row binding needs an
+  identifier known before the INSERT.
+- Add `allow_plaintext: false`, which refuses stored values that are not ciphertext.
+- Add `derive_value_keys`, which encrypts every value under its own HKDF-derived key and lifts the limit of about
+  2^32 values per AES-GCM key. Version 2.0 cannot read these values, and each is about 48 characters longer.
+- Add named blind indexes (`#[BlindIndex(name: ...)]`), the `email` and `email_domain` normalizers, and custom
+  normalizers through `BlindIndexNormalizerInterface`.
+- Add `retired_blind_index_keys` to rotate the blind index key without downtime, and `BlindIndexQueryHelper::hashes()`.
+  `criteria()` returns a list of hashes while retired keys are configured.
+- Recompute a blind index when its source changes and fill in a missing hash on any other flush. An existing hash
+  is replaced only by `encrypt:blind-index`. Accept
+  integer, `Stringable` and backed enum sources.
+- Add `encrypt:database status`, which counts values per algorithm and key ID without decrypting them. Support
+  association identifiers in `encrypt:database`, and make `decrypt` stop on a value that a text column cannot
+  hold: a NUL byte on PostgreSQL, and for `encrypted_<type>` columns invalid UTF-8 too.
+- Add the `kms` option, which unwraps the configured keys through `symfony/key-management` once per key and
+  process. It needs PHP 8.4 and `symfony/key-management` 8.2, which is experimental.
+- Require `doctrine/dbal` 3.8 or newer, for row locks, and `symfony/polyfill-intl-idn`, which the `email` normalizers use.
+
 ## 2.0.0 (2026-10-08) Hardening, encrypted_text DBAL type, and blind-index queries
 
 Changes three defaults that 1.x left open. Most installations need no configuration change; see
