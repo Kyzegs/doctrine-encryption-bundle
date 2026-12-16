@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Kyzegs\DoctrineEncryptionBundle\EventListener;
 
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Event\OnClearEventArgs;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\Persistence\Event\LifecycleEventArgs;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
@@ -26,11 +27,18 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
     protected array $encryptedFieldCache = [];
 
     /**
-     * The value of each field before onFlush encrypted it, and the ciphertext it wrote in its place.
+     * The value of each field before onFlush encrypted it, the ciphertext it wrote in its place, and the field.
      *
-     * @var \WeakMap<object, array<string, array{mixed, mixed}>>
+     * @var \WeakMap<object, array<string, array{mixed, mixed, EncryptedField}>>
      */
     private \WeakMap $rawValues;
+
+    /**
+     * Entities loaded while the listener was disabled, which hold the ciphertext of their encrypted fields.
+     *
+     * @var \WeakMap<object, true>
+     */
+    private \WeakMap $loadedWhileDisabled;
 
     private readonly EncryptedJsonCodec $encryptedJsonCodec;
 
@@ -48,6 +56,7 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
         $this->encryptedJsonCodec = $encryptedJsonCodec ?? new EncryptedJsonCodec($encryptor);
         $this->encryptorRegistry = $encryptorRegistry ?? new EncryptorRegistry($encryptor);
         $this->rawValues = new \WeakMap();
+        $this->loadedWhileDisabled = new \WeakMap();
     }
 
     public function getEncryptor(): EncryptorInterface
@@ -85,6 +94,8 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
     {
         // Decrypting while onFlush is disabled would hand plaintext back to Doctrine and persist it in the clear.
         if ($this->isDisabled) {
+            $this->loadedWhileDisabled[$args->getObject()] = true;
+
             return;
         }
 
@@ -101,6 +112,23 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
     public function postPersist(LifecycleEventArgs $args): void
     {
         $this->restoreRawValues($args);
+    }
+
+    /**
+     * A flush that fails after onFlush closes the entity manager, which clears it, and leaves the ciphertext in the
+     * entities. Copying it from there onto another entity would encrypt it again, so a field still holding exactly what
+     * was written gets its value back. The remembered values stay: a clear() during a flush or of another entity manager
+     * must not keep postPersist and postUpdate from restoring.
+     */
+    public function onClear(OnClearEventArgs $args): void
+    {
+        foreach ($this->rawValues as $entity => $rawValues) {
+            foreach ($rawValues as [$rawValue, $encryptedValue, $property]) {
+                if ($property->getValue($entity) === $encryptedValue) {
+                    $property->setValue($entity, $rawValue);
+                }
+            }
+        }
     }
 
     public function decryptValue(?string $value, ?string $columnName): ?string
@@ -137,10 +165,11 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
 
         if ($encrypt) {
             // Before the blind indexes, which have to hash the plaintext as well.
-            $this->restoreRawValuesOfFailedFlush($entity, $properties, $changeSet);
+            $this->restoreRawValuesOfFailedFlush($entity, $changeSet);
 
             if ([] !== $blindIndexes) {
-                $blindIndexesUpdated = $this->blindIndexUpdater->update($entity, $blindIndexes);
+                // A source that did not change only fills a missing index, unless it may hold ciphertext.
+                $blindIndexesUpdated = $this->blindIndexUpdater->update($entity, $blindIndexes, $changeSet, !isset($this->loadedWhileDisabled[$entity]));
             }
         }
 
@@ -163,7 +192,7 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
             }
 
             if ($property->isRowBound()) {
-                $rowId ??= RowIdentifier::fromEntity($metadata, $entity, $objectManager->getConnection()->getDatabasePlatform());
+                $rowId ??= RowIdentifier::fromEntity($metadata, $entity, $objectManager->getConnection());
             }
             $associatedData = $property->getAssociatedData($rowId) ?? $field;
             $encryptor = $this->getFieldEncryptor($property);
@@ -175,7 +204,7 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
                 if ($encrypt) {
                     $encryptedValue = $codec->encrypt($value, $associatedData, $context);
                     $property->setValue($entity, $encryptedValue);
-                    $this->rememberRawValue($entity, $field, $value, $encryptedValue);
+                    $this->rememberRawValue($entity, $field, $property, $value, $encryptedValue);
                     $encryptedFieldsUpdated = true;
                     continue;
                 }
@@ -190,7 +219,7 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
             if ($encrypt) {
                 $encryptedValue = $encryptor->encrypt((string) $value, $associatedData);
                 $property->setValue($entity, $encryptedValue);
-                $this->rememberRawValue($entity, $field, $value, $encryptedValue);
+                $this->rememberRawValue($entity, $field, $property, $value, $encryptedValue);
                 $encryptedFieldsUpdated = true;
                 continue;
             }
@@ -235,10 +264,9 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
         $objectManager = $args->getObjectManager();
         $unitOfWork = $objectManager->getUnitOfWork();
         $objectId = spl_object_id($entity);
-        $properties = $this->getEncryptedFields($objectManager, $entity);
 
-        foreach ($this->rawValues[$entity] as $field => [$rawValue]) {
-            $properties[$field]->setValue($entity, $rawValue);
+        foreach ($this->rawValues[$entity] as $field => [$rawValue, , $property]) {
+            $property->setValue($entity, $rawValue);
             // Without this the unit of work keeps the ciphertext it just wrote, so the next flush sees the
             // restored plaintext as a change and rewrites every encrypted column.
             $unitOfWork->setOriginalEntityProperty($objectId, $field, $rawValue);
@@ -247,33 +275,32 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
         unset($this->rawValues[$entity]);
     }
 
-    private function rememberRawValue(object $entity, string $field, mixed $value, mixed $encryptedValue): void
+    private function rememberRawValue(object $entity, string $field, EncryptedField $property, mixed $value, mixed $encryptedValue): void
     {
         $rawValues = $this->rawValues[$entity] ?? [];
-        $rawValues[$field] = [$value, $encryptedValue];
+        $rawValues[$field] = [$value, $encryptedValue, $property];
         $this->rawValues[$entity] = $rawValues;
     }
 
     /**
-     * A flush that fails after onFlush leaves the ciphertext in the entity, so persisting it again would encrypt
-     * the ciphertext. A field still holding exactly what was written gets its value back; one the application
-     * changed since keeps the new value.
+     * A flush that fails in onFlush, here or in another listener, leaves the entity manager open and the ciphertext in
+     * the entity, so flushing it again would encrypt the ciphertext. A field still holding exactly what was written gets
+     * its value back; one the application changed since keeps the new value.
      *
-     * @param array<string, EncryptedField> $properties
-     * @param array<string, mixed>          $changeSet
+     * @param array<string, mixed> $changeSet
      */
-    private function restoreRawValuesOfFailedFlush(object $entity, array $properties, array $changeSet): void
+    private function restoreRawValuesOfFailedFlush(object $entity, array $changeSet): void
     {
         if (!isset($this->rawValues[$entity])) {
             return;
         }
 
         $rawValues = $this->rawValues[$entity];
-        foreach ($rawValues as $field => [$rawValue, $encryptedValue]) {
-            if ($properties[$field]->getValue($entity) !== $encryptedValue) {
+        foreach ($rawValues as $field => [$rawValue, $encryptedValue, $property]) {
+            if ($property->getValue($entity) !== $encryptedValue) {
                 unset($rawValues[$field]);
             } elseif (array_key_exists($field, $changeSet)) {
-                $properties[$field]->setValue($entity, $rawValue);
+                $property->setValue($entity, $rawValue);
             }
         }
         $this->rawValues[$entity] = $rawValues;

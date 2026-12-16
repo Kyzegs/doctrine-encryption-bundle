@@ -102,7 +102,7 @@ final class Configuration implements ConfigurationInterface
                 ->end()
                 ->booleanNode('derive_value_keys')
                     ->defaultFalse()
-                    ->info('Encrypt every value under its own HKDF-derived key, lifting the AES-GCM limit of about 2^32 values per key. Version 2.0 cannot read these values, so enable it only once every instance runs 2.1 or later.')
+                    ->info('Encrypt every value under its own HKDF-derived key, lifting the AES-GCM limit of about 2^32 values per key. Each value gets about 48 characters longer, so check fixed-length columns before rotating. Version 2.0 cannot read these values, so enable it only once every instance runs 2.1 or later.')
                 ->end()
                 ->scalarNode('listener_class')
                     ->defaultValue(DoctrineEncryptListener::class)

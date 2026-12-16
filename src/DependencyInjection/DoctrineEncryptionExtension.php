@@ -90,7 +90,8 @@ final class DoctrineEncryptionExtension extends Extension
 
         if (null !== $config['encryptor_service']) {
             $container->removeDefinition(EncryptorInterface::class);
-            $container->setAlias(EncryptorInterface::class, $config['encryptor_service']);
+            // Public like the definition it replaces, which the bundle's boot() fetches for the DBAL types.
+            $container->setAlias(EncryptorInterface::class, $config['encryptor_service'])->setPublic(true);
         }
 
         $doctrineListener = new Definition($config['listener_class']);
@@ -126,12 +127,15 @@ final class DoctrineEncryptionExtension extends Extension
                 'connection' => $connectionName,
             ]);
 
-            if (method_exists($config['listener_class'], 'postPersist')) {
-                $doctrineListener->addTag('doctrine.event_listener', [
-                    'event' => 'postPersist',
-                    'priority' => 500,
-                    'connection' => $connectionName,
-                ]);
+            // A custom listener_class may implement only DoctrineEncryptListenerInterface.
+            foreach (['postPersist', 'onClear'] as $event) {
+                if (method_exists($config['listener_class'], $event)) {
+                    $doctrineListener->addTag('doctrine.event_listener', [
+                        'event' => $event,
+                        'priority' => 500,
+                        'connection' => $connectionName,
+                    ]);
+                }
             }
 
             $doctrineListener->addTag('doctrine.event_listener', [

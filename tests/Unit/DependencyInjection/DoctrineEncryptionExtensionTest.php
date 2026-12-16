@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Kyzegs\DoctrineEncryptionBundle\Tests\Unit\DependencyInjection;
 
+use Doctrine\ORM\Event\OnFlushEventArgs;
+use Doctrine\Persistence\Event\LifecycleEventArgs;
 use Kyzegs\DoctrineEncryptionBundle\DependencyInjection\DoctrineEncryptionExtension;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesCbcEncryptor;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
@@ -105,6 +107,19 @@ final class DoctrineEncryptionExtensionTest extends TestCase
         self::assertStringStartsWith('SSEB1:gcm:2027:', (string) $registry->get('medical')->encrypt('secret', 'notes'));
     }
 
+    public function testTheListenerHearsOnlyTheEventsItsClassHandles(): void
+    {
+        $events = static function (string $listenerClass): array {
+            $container = new ContainerBuilder();
+            (new DoctrineEncryptionExtension())->load([['encrypt_key' => self::ENCRYPT_KEY, 'enable_twig' => false, 'listener_class' => $listenerClass]], $container);
+
+            return array_column($container->getDefinition(DoctrineEncryptListenerInterface::class)->getTag('doctrine.event_listener'), 'event');
+        };
+
+        self::assertSame(['postLoad', 'postUpdate', 'postPersist', 'onClear', 'onFlush'], $events(DoctrineEncryptListener::class));
+        self::assertSame(['postLoad', 'postUpdate', 'onFlush'], $events(InterfaceOnlyListener::class));
+    }
+
     /**
      * @template T of object
      *
@@ -126,5 +141,21 @@ final class DoctrineEncryptionExtensionTest extends TestCase
         self::assertInstanceOf($id, $service);
 
         return $service;
+    }
+}
+
+/** A listener_class written against the interface alone. */
+final class InterfaceOnlyListener implements DoctrineEncryptListenerInterface
+{
+    public function onFlush(OnFlushEventArgs $args): void
+    {
+    }
+
+    public function postUpdate(LifecycleEventArgs $args): void
+    {
+    }
+
+    public function postLoad(LifecycleEventArgs $args): void
+    {
     }
 }

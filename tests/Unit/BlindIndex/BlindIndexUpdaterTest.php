@@ -44,6 +44,32 @@ class BlindIndexUpdaterTest extends TestCase
         $this->assertNull($entity->emailLookupHash);
     }
 
+    public function testAnUnchangedSourceOnlyFillsAMissingIndexWhenAsked(): void
+    {
+        $entity = new BlindIndexUpdaterTestEntity();
+        $field = $this->createField('emailLookupHash', 'email');
+        $fields = [$field->getField() => $field];
+        $updater = new BlindIndexUpdater(new HmacBlindIndexHasher('secret'));
+        $unchanged = ['name' => [null, 'Test']];
+
+        // A partial object, or an entity whose source the application did not load.
+        $entity->emailLookupHash = 'existing';
+        $this->assertFalse($updater->update($entity, $fields, $unchanged, true));
+        $entity->email = 'test@example.com';
+        $this->assertFalse($updater->update($entity, $fields, $unchanged, true));
+        $this->assertSame('existing', $entity->emailLookupHash);
+
+        $entity->emailLookupHash = null;
+        $this->assertTrue($updater->update($entity, $fields, $unchanged, true));
+        $this->assertSame(hash_hmac('sha256', 'test@example.com', 'secret'), $entity->emailLookupHash);
+
+        $typed = new BlindIndexUpdaterTypedTestEntity();
+        $typed->email = 'test@example.com';
+        $field = $this->createField('lookup', 'email', BlindIndexUpdaterTypedTestEntity::class);
+        $this->assertTrue($updater->update($typed, [$field->getField() => $field], $unchanged, true));
+        $this->assertSame(hash_hmac('sha256', 'test@example.com', 'secret'), $typed->lookup);
+    }
+
     public function testThrowsForObjectSourceValue(): void
     {
         $entity = new BlindIndexUpdaterTestEntity();

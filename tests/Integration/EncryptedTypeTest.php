@@ -16,9 +16,12 @@ use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use Doctrine\Persistence\ManagerRegistry;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexQueryHelper;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesCbcEncryptor;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesGcmEncryptor;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\CiphertextEnvelope;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
+use Kyzegs\DoctrineEncryptionBundle\Key\StaticKeyProvider;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\Suit;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\TypedEntry;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\TypedProfile;
@@ -32,6 +35,8 @@ use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\Definition;
+use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\HttpKernel\KernelInterface;
 
 final class EncryptedTypeTest extends KernelTestCase
@@ -58,10 +63,10 @@ final class EncryptedTypeTest extends KernelTestCase
         restore_exception_handler();
     }
 
-    /** @param array{environment?: string, debug?: bool, register?: \Closure(ContainerBuilder): void} $options */
+    /** @param array{environment?: string, debug?: bool, encryption?: array<string, mixed>, register?: \Closure(ContainerBuilder): void} $options */
     protected static function createKernel(array $options = []): KernelInterface
     {
-        return new IntegrationKernel($options['environment'] ?? 'test', false, registerServices: $options['register'] ?? null);
+        return new IntegrationKernel($options['environment'] ?? 'test', false, encryptionConfig: $options['encryption'] ?? [], registerServices: $options['register'] ?? null);
     }
 
     public function testEveryColumnRoundTripsAsCiphertext(): void
@@ -268,6 +273,54 @@ final class EncryptedTypeTest extends KernelTestCase
         self::bootKernel(['register' => static function (ContainerBuilder $container): void {
             $container->loadFromExtension('doctrine', ['dbal' => ['types' => ['user_iban' => StringType::class]]]);
         }]);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, \Closure(ContainerBuilder): void, non-empty-string}> */
+    public static function encryptorConfigurations(): iterable
+    {
+        yield 'encryptor_service' => [['encryptor_service' => 'app.encryptor'], static function (ContainerBuilder $container): void {
+            $container->register('app.encryptor', AesGcmEncryptor::class)
+                ->setArguments([new Reference('event_dispatcher')])
+                ->addMethodCall('setKeyProvider', [new Definition(StaticKeyProvider::class, [IntegrationKernel::FINANCIAL_KEY, 'service'])]);
+        }, 'SSEB1:gcm:service:'];
+        yield 'key_provider_service' => [['key_provider_service' => 'app.key_provider'], static function (ContainerBuilder $container): void {
+            $container->register('app.key_provider', StaticKeyProvider::class)
+                ->setArguments([IntegrationKernel::FINANCIAL_KEY, 'provided', ['financial' => IntegrationKernel::FINANCIAL_KEY]]);
+        }, 'SSEB1:gcm:provided:'];
+        yield 'encryptor_class' => [['encryptor_class' => AesCbcEncryptor::class, 'allow_legacy_cbc' => true], static function (): void {
+        }, 'SSEB1:cbc:integration:'];
+    }
+
+    /**
+     * @param array<string, mixed>             $config
+     * @param \Closure(ContainerBuilder): void $register
+     * @param non-empty-string                 $prefix
+     */
+    #[DataProvider('encryptorConfigurations')]
+    public function testTheTypesUseTheConfiguredEncryptor(array $config, \Closure $register, string $prefix): void
+    {
+        self::ensureKernelShutdown();
+        $registry = self::bootKernel(['encryption' => $config, 'register' => $register])->getContainer()->get('doctrine');
+        self::assertInstanceOf(ManagerRegistry::class, $registry);
+        $entityManager = $registry->getManager();
+        self::assertInstanceOf(EntityManagerInterface::class, $entityManager);
+        (new SchemaTool($entityManager))->createSchema([$entityManager->getClassMetadata(TypedSecret::class), $entityManager->getClassMetadata(TypedValues::class)]);
+
+        $secret = new TypedSecret();
+        $secret->secret = 'Typed Secret';
+        $values = new TypedValues();
+        $values->count = 42;
+        $entityManager->persist($secret);
+        $entityManager->persist($values);
+        $entityManager->flush();
+        $entityManager->clear();
+
+        $connection = $entityManager->getConnection();
+        self::assertStringStartsWith($prefix, (string) $connection->fetchOne('SELECT secret FROM typed_secret'));
+        self::assertStringStartsWith($prefix, (string) $connection->fetchOne('SELECT count FROM typed_values'));
+        self::assertSame('Typed Secret', $entityManager->find(TypedSecret::class, $secret->id)?->secret);
+        self::assertSame(42, $entityManager->find(TypedValues::class, $values->id)?->count);
+        $entityManager->close();
     }
 
     /** @return iterable<string, array{string}> */

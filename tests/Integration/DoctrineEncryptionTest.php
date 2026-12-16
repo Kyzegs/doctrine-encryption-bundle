@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Kyzegs\DoctrineEncryptionBundle\Tests\Integration;
 
+use Doctrine\Common\EventManager;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Events;
 use Doctrine\ORM\Tools\SchemaTool;
 use Doctrine\Persistence\ManagerRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
@@ -419,8 +422,9 @@ final class DoctrineEncryptionTest extends KernelTestCase
         } catch (UniqueConstraintViolationException) {
         }
 
-        // The failed flush left ciphertext in the entity. A field the application sets again keeps its new value.
-        self::assertStringEndsWith('<ENC>', $account->secret);
+        // The failed flush closed the entity manager, which put the plaintext back.
+        self::assertSame('Retry Secret', $account->secret);
+        self::assertSame(['retry' => true], $account->data);
         $account->username = 'free';
         $registry = self::getContainer()->get('doctrine');
         self::assertInstanceOf(ManagerRegistry::class, $registry);
@@ -460,6 +464,107 @@ final class DoctrineEncryptionTest extends KernelTestCase
         $entityManager->clear();
 
         self::assertSame('Changed Secret', $entityManager->find(UniqueAccount::class, $account->id)?->secret);
+    }
+
+    public function testValueCopiedFromAnEntityWhoseFlushFailedIsEncryptedOnce(): void
+    {
+        $this->entityManager->persist(new UniqueAccount('taken', 'First Secret'));
+        $account = new UniqueAccount('mine', 'Old Secret');
+        $this->entityManager->persist($account);
+        $this->entityManager->flush();
+        $this->entityManager->clear();
+
+        $edited = $this->entityManager->find(UniqueAccount::class, $account->id);
+        self::assertInstanceOf(UniqueAccount::class, $edited);
+        $edited->secret = 'New Secret';
+        $edited->data = ['new' => true];
+        $edited->username = 'taken';
+
+        try {
+            $this->entityManager->flush();
+            self::fail('The username is taken.');
+        } catch (UniqueConstraintViolationException) {
+        }
+
+        // What a re-rendered form, a copy onto a freshly loaded entity or ORM 2's merge() does with the edited entity.
+        $registry = self::getContainer()->get('doctrine');
+        self::assertInstanceOf(ManagerRegistry::class, $registry);
+        $entityManager = $registry->resetManager();
+        self::assertInstanceOf(EntityManagerInterface::class, $entityManager);
+        $fresh = $entityManager->find(UniqueAccount::class, $account->id);
+        self::assertInstanceOf(UniqueAccount::class, $fresh);
+        $fresh->secret = $edited->secret;
+        $fresh->data = $edited->data;
+        $entityManager->flush();
+        $entityManager->clear();
+
+        $loaded = $entityManager->find(UniqueAccount::class, $account->id);
+        self::assertInstanceOf(UniqueAccount::class, $loaded);
+        self::assertSame('New Secret', $loaded->secret);
+        self::assertSame(['new' => true], $loaded->data);
+    }
+
+    public function testFlushRetriedAfterAnotherOnFlushListenerFailedEncryptsThePlaintextOnce(): void
+    {
+        $failOnce = new class {
+            public bool $failed = false;
+
+            public function onFlush(): void
+            {
+                if (!$this->failed) {
+                    $this->failed = true;
+
+                    throw new \RuntimeException('Failed in onFlush.');
+                }
+            }
+        };
+        // Runs after the bundle's listener, and an exception there leaves the entity manager open.
+        $this->entityManager->getEventManager()->addEventListener(Events::onFlush, $failOnce);
+        $account = new UniqueAccount('mine', 'Retry Secret', ['retry' => true]);
+        $this->entityManager->persist($account);
+
+        try {
+            $this->entityManager->flush();
+            self::fail('The listener throws.');
+        } catch (\RuntimeException) {
+        }
+
+        self::assertTrue($this->entityManager->isOpen());
+        $this->entityManager->flush();
+        self::assertSame('Retry Secret', $account->secret);
+        $this->entityManager->clear();
+
+        $loaded = $this->entityManager->find(UniqueAccount::class, $account->id);
+        self::assertInstanceOf(UniqueAccount::class, $loaded);
+        self::assertSame('Retry Secret', $loaded->secret);
+        self::assertSame(['retry' => true], $loaded->data);
+    }
+
+    public function testClearingAnotherEntityManagerDuringAFlushKeepsTheRestoredPlaintextUnchanged(): void
+    {
+        $entityManager = $this->entityManager;
+        $eventManager = $entityManager->getEventManager();
+        self::assertInstanceOf(EventManager::class, $eventManager);
+        $other = new EntityManager($entityManager->getConnection(), $entityManager->getConfiguration(), $eventManager);
+        $eventManager->addEventListener(Events::onFlush, new class($other) {
+            public function __construct(private readonly EntityManagerInterface $other)
+            {
+            }
+
+            public function onFlush(): void
+            {
+                $this->other->clear();
+            }
+        });
+        $account = new UniqueAccount('mine', 'Secret', ['plain' => true]);
+        $entityManager->persist($account);
+        $entityManager->flush();
+
+        self::assertSame('Secret', $account->secret);
+        $unitOfWork = $entityManager->getUnitOfWork();
+        $unitOfWork->computeChangeSets();
+        // The unit of work knows the plaintext as well, so the next flush writes nothing.
+        self::assertSame([], $unitOfWork->getEntityChangeSet($account));
     }
 
     public function testOptionalTwigExtensionIsRegistered(): void

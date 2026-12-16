@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Kyzegs\DoctrineEncryptionBundle\Mapping;
 
+use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Types\Type;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
+use Kyzegs\DoctrineEncryptionBundle\Types\ConnectionTypes;
 
 /**
  * Identifies a row for the associated data of a field bound to it.
@@ -24,7 +26,7 @@ final class RowIdentifier
      *
      * @return string|null null while an identifier is not assigned
      */
-    public static function fromEntity(ClassMetadata $metadata, object $entity, AbstractPlatform $platform): ?string
+    public static function fromEntity(ClassMetadata $metadata, object $entity, Connection $connection): ?string
     {
         $values = $metadata->getIdentifierValues($entity);
         $databaseValues = [];
@@ -34,7 +36,7 @@ final class RowIdentifier
                 return null;
             }
 
-            $databaseValues[] = self::databaseValue(Type::getType((string) $metadata->getTypeOfField($field)), $values[$field], $platform);
+            $databaseValues[] = self::databaseValue(ConnectionTypes::get($connection, (string) $metadata->getTypeOfField($field)), $values[$field], $connection->getDatabasePlatform());
         }
 
         return self::encode($databaseValues);

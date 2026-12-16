@@ -161,6 +161,19 @@ final class EncryptedFieldMetadataProviderTest extends TestCase
         self::assertSame('attributeField', $fields['attributeField']->getAssociatedData());
     }
 
+    public function testAnAttributeWithoutABindingTakesTheMappingOption(): void
+    {
+        $metadata = $this->metadata([
+            'attributeField' => ['options' => ['encrypted_bind' => 'table']],
+            'customAttributeField' => ['options' => ['encrypted_bind' => 'table']],
+        ]);
+
+        $fields = (new EncryptedFieldMetadataProvider([Encrypted::class, EncryptedFieldMetadataProviderTestCustomAttribute::class]))->getForClassMetadata($metadata, $this->createStub(ClassMetadataFactory::class));
+
+        self::assertSame('things.attributeField', $fields['attributeField']->getAssociatedData());
+        self::assertSame('things.customAttributeField', $fields['customAttributeField']->getAssociatedData());
+    }
+
     public function testRowBindingAppendsTheRowIdentifier(): void
     {
         $metadata = $this->metadata(['externalField' => ['options' => ['encrypted' => true, 'encrypted_bind' => 'row']]], new AssignedGenerator());
@@ -224,7 +237,7 @@ final class EncryptedFieldMetadataProviderTest extends TestCase
         yield 'binding without encryption' => ['plainField', ['encrypted' => false, 'encrypted_bind' => 'row'], 'without being encrypted'];
         yield 'empty key' => ['externalField', ['encrypted' => true, 'encrypted_key' => ''], 'other than a key name'];
         yield 'unknown binding' => ['externalField', ['encrypted' => true, 'encrypted_bind' => 'column'], 'unsupported "encrypted_bind"'];
-        yield 'binding conflicting with the attribute' => ['attributeField', ['encrypted_bind' => 'row'], 'declares conflicting bindings "field" and "row"'];
+        yield 'binding conflicting with the attribute' => ['fieldBoundField', ['encrypted_bind' => 'row'], 'declares conflicting bindings "field" and "row"'];
     }
 
     public function testAttributeRejectsUnknownBindingAndEmptyKey(): void
@@ -293,6 +306,12 @@ final class EncryptedFieldMetadataProviderTestEntity
 
     public string $externalField;
 
+    #[Encrypted(bind: Encrypted::BIND_FIELD)]
+    public string $fieldBoundField;
+
+    #[EncryptedFieldMetadataProviderTestCustomAttribute]
+    public string $customAttributeField;
+
     /** @var array<mixed> */
     #[Encrypted(format: Encrypted::FORMAT_JSON)]
     public array $jsonAttributeField;
@@ -301,4 +320,10 @@ final class EncryptedFieldMetadataProviderTestEntity
     public array $externalJsonField;
 
     public string $plainField;
+}
+
+/** An application's own attribute, configured under "annotation_classes". */
+#[\Attribute(\Attribute::TARGET_PROPERTY)]
+final class EncryptedFieldMetadataProviderTestCustomAttribute
+{
 }

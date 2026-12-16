@@ -10,6 +10,8 @@ use Doctrine\Persistence\ManagerRegistry;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexQueryHelper;
 use Kyzegs\DoctrineEncryptionBundle\Command\BlindIndexDatabaseCommand;
+use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListener;
+use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListenerInterface;
 use Kyzegs\DoctrineEncryptionBundle\Hashers\HmacBlindIndexHasher;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedContact;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedRecord;
@@ -101,7 +103,7 @@ final class BlindIndexTest extends KernelTestCase
         self::assertSame($id, $this->entityManager->getRepository(InheritedContact::class)->findOneBy($criteria)?->id);
     }
 
-    public function testAnyFlushOfAnEntityRepairsAStaleHash(): void
+    public function testAFlushFillsAMissingHashButLeavesAnExistingOneToTheCommand(): void
     {
         $record = new EncryptedRecord();
         $record->secret = 'Repaired Secret';
@@ -109,21 +111,50 @@ final class BlindIndexTest extends KernelTestCase
         $record->contact = new EncryptedContact('Embedded Secret');
         $this->entityManager->persist($record);
         $this->entityManager->flush();
-
         $connection = $this->entityManager->getConnection();
-        $connection->executeStatement("UPDATE encrypted_record SET secret_lookup = 'stale' WHERE id = ?", [$record->id]);
+        $current = hash_hmac('sha256', 'repaired secret', IntegrationKernel::BLIND_INDEX_KEY);
+
+        // What a row written under a retired key, or before the index was mapped, holds.
+        foreach ([['stale', 'stale'], [null, $current]] as [$stored, $expected]) {
+            $connection->executeStatement('UPDATE encrypted_record SET secret_lookup = ? WHERE id = ?', [$stored, $record->id]);
+            $this->entityManager->clear();
+            $loaded = $this->entityManager->find(EncryptedRecord::class, $record->id);
+            self::assertInstanceOf(EncryptedRecord::class, $loaded);
+            // Changes a field the index does not read.
+            $loaded->metadata = ['touched' => $stored];
+            $this->entityManager->flush();
+
+            self::assertSame($expected, $connection->fetchOne('SELECT secret_lookup FROM encrypted_record WHERE id = ?', [$record->id]));
+        }
+
+        $this->entityManager->clear();
+        $this->runBlindIndexCommand();
+        self::assertSame($current, $connection->fetchOne('SELECT secret_lookup FROM encrypted_record WHERE id = ?', [$record->id]));
+    }
+
+    public function testAnEntityLoadedWhileTheListenerWasDisabledKeepsItsHashes(): void
+    {
+        $record = new EncryptedRecord();
+        $record->secret = 'Loaded Secret';
+        $record->mappedSecret = 'Mapped Secret';
+        $record->contact = new EncryptedContact('Embedded Secret');
+        $this->entityManager->persist($record);
+        $this->entityManager->flush();
+        $connection = $this->entityManager->getConnection();
+        $connection->executeStatement('UPDATE encrypted_record SET secret_lookup = NULL WHERE id = ?', [$record->id]);
         $this->entityManager->clear();
 
+        $listener = self::getContainer()->get(DoctrineEncryptListenerInterface::class);
+        self::assertInstanceOf(DoctrineEncryptListener::class, $listener);
+        $listener->setIsDisabled(true);
         $loaded = $this->entityManager->find(EncryptedRecord::class, $record->id);
+        $listener->setIsDisabled(false);
         self::assertInstanceOf(EncryptedRecord::class, $loaded);
-        // Changes a field the index does not read.
+        // It holds the ciphertext, whose hash would find nothing.
         $loaded->metadata = ['touched' => true];
         $this->entityManager->flush();
 
-        self::assertSame(
-            hash_hmac('sha256', 'repaired secret', IntegrationKernel::BLIND_INDEX_KEY),
-            $connection->fetchOne('SELECT secret_lookup FROM encrypted_record WHERE id = ?', [$record->id]),
-        );
+        self::assertNull($connection->fetchOne('SELECT secret_lookup FROM encrypted_record WHERE id = ?', [$record->id]));
     }
 
     public function testCommandWalksAnInheritanceHierarchyOnceAndFillsSubclassIndexes(): void
