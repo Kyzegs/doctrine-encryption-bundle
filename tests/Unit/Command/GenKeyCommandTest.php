@@ -18,7 +18,8 @@ class GenKeyCommandTest extends TestCase
     public function testExecute(): void
     {
         $application = new Application();
-        $application->addCommand(new GenKeyCommand());
+        // Unlike add() and addCommand(), which replaced it in Symfony 7.4, available on every supported version.
+        $application->addCommands([new GenKeyCommand()]);
 
         $command = $application->find('encrypt:genkey');
 

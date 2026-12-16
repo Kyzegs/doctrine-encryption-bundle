@@ -19,6 +19,12 @@ final readonly class EncryptedJsonCodec
     ) {
     }
 
+    /** Returns a codec that encrypts with another encryptor, such as the one of a named key. */
+    public function withEncryptor(EncryptorInterface $encryptor): self
+    {
+        return new self($encryptor, $this->allowPlaintext);
+    }
+
     /** @return array<string, array{version: int, ciphertext: string}>|null */
     public function encrypt(#[\SensitiveParameter] mixed $value, string $columnName, string $context): ?array
     {

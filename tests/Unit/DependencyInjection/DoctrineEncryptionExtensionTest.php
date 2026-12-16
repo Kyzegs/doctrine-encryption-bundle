@@ -9,6 +9,8 @@ use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesCbcEncryptor;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorRegistry;
+use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListener;
+use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListenerInterface;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
@@ -55,6 +57,18 @@ final class DoctrineEncryptionExtensionTest extends TestCase
         $this->expectException(EncryptException::class);
         $this->expectExceptionMessage('has no withKeyId() method');
         $registry->get('medical');
+    }
+
+    public function testTheListenerEncryptsWithTheNamedKeys(): void
+    {
+        $listener = $this->service(DoctrineEncryptListenerInterface::class, [
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+        ]);
+
+        // Autowired, so a custom listener_class receives it as well.
+        $registry = (new \ReflectionProperty(DoctrineEncryptListener::class, 'encryptorRegistry'))->getValue($listener);
+        self::assertInstanceOf(EncryptorRegistry::class, $registry);
+        self::assertStringStartsWith('SSEB1:gcm:medical-2026:', (string) $registry->get('medical')->encrypt('diagnosis', 'notes'));
     }
 
     public function testStrictModeReachesTheEncryptorAndTheJsonCodec(): void
