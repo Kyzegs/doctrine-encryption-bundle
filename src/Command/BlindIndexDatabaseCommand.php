@@ -6,7 +6,6 @@ namespace Kyzegs\DoctrineEncryptionBundle\Command;
 
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\Persistence\ManagerRegistry;
-use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexField;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexUpdater;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
@@ -65,8 +64,13 @@ final class BlindIndexDatabaseCommand extends Command
         }
 
         $processed = 0;
-        foreach ($fieldsByClass as $className => $fields) {
-            $processed += $this->updateEntities($entityManager, $className, $fields, $batchSize, $dryRun);
+        foreach (array_keys($fieldsByClass) as $className) {
+            // A query for a class returns its subclasses too, so an inheritance hierarchy is walked once, from the top.
+            if ([] !== array_intersect($entityManager->getClassMetadata($className)->parentClasses, array_keys($fieldsByClass))) {
+                continue;
+            }
+
+            $processed += $this->updateEntities($entityManager, $className, $batchSize, $dryRun);
         }
 
         if (!$dryRun) {
@@ -80,17 +84,17 @@ final class BlindIndexDatabaseCommand extends Command
     }
 
     /**
-     * @param class-string                   $className
-     * @param array<string, BlindIndexField> $fields
+     * @param class-string $className
      */
-    private function updateEntities(EntityManagerInterface $entityManager, string $className, array $fields, int $batchSize, bool $dryRun): int
+    private function updateEntities(EntityManagerInterface $entityManager, string $className, int $batchSize, bool $dryRun): int
     {
         $query = $entityManager->createQueryBuilder()->select('entity')->from($className, 'entity')->getQuery();
         $processed = 0;
 
         foreach ($query->toIterable() as $entity) {
             if (!$dryRun) {
-                $this->blindIndexUpdater->update($entity, $fields);
+                // Per entity, since a subclass may map indexes of its own.
+                $this->blindIndexUpdater->update($entity, $this->blindIndexMetadataProvider->getForEntity($entityManager, $entity));
             }
             ++$processed;
 

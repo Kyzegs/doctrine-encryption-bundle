@@ -89,7 +89,8 @@ final class BlindIndexMetadataProvider
                     $properties[$field],
                     $sourceField,
                     $properties[$sourceField],
-                    $attribute->getNormalizer()
+                    $attribute->getNormalizer(),
+                    $attribute->getName(),
                 );
             }
         }

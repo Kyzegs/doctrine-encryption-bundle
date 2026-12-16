@@ -39,17 +39,17 @@ final class CiphertextEnvelope
 
     public static function encode(string $algorithm, string $keyId, string $associatedData, string $payload): string
     {
+        return self::header($algorithm, $keyId, $associatedData).':'.self::base64UrlEncode($payload).DoctrineEncryptListenerInterface::ENCRYPTED_SUFFIX;
+    }
+
+    /** Everything before the payload, which an algorithm may authenticate as a whole. */
+    public static function header(string $algorithm, string $keyId, string $associatedData): string
+    {
         if (1 !== preg_match('/^[A-Za-z0-9._-]{1,64}$/', $keyId)) {
             throw new EncryptException('Ciphertext key IDs must contain only letters, numbers, dot, underscore, or hyphen.');
         }
 
-        return implode(':', [
-            self::PREFIX,
-            $algorithm,
-            $keyId,
-            self::base64UrlEncode($associatedData),
-            self::base64UrlEncode($payload),
-        ]).DoctrineEncryptListenerInterface::ENCRYPTED_SUFFIX;
+        return implode(':', [self::PREFIX, $algorithm, $keyId, self::base64UrlEncode($associatedData)]);
     }
 
     /** @return array{algorithm: string, key_id: string, associated_data: string, payload: string}|null */

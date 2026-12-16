@@ -10,6 +10,8 @@
 >
     <php>
         <ini name="error_reporting" value="-1"/>
+        <!-- Every kernel configuration the tests boot keeps its compiled container loaded. -->
+        <ini name="memory_limit" value="512M"/>
         <env name="SYMFONY_DEPRECATIONS_HELPER" value="max[self]=0&amp;max[direct]=0&amp;quiet[]=indirect&amp;quiet[]=other"/>
     </php>
 

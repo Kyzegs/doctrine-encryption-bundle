@@ -1,5 +1,67 @@
 # Upgrade guide
 
+## Upgrading from 2.0 to 2.1
+
+Existing ciphertext and blind-index hashes stay valid, and most applications need no change. Upgrade with:
+
+```console
+composer require kyzegs/doctrine-encryption-bundle:^2.1
+```
+
+### Check first if you ran `encrypt:database` on 2.0
+
+2.0 could skip rows during `encrypt:database` (it paged by offset, so a row deleted during the run hid the next
+one) and could overwrite a value the application saved while a batch was running. If you removed a retired key
+after `rotate`, or are about to, some rows may still use it. With the old key still configured, run:
+
+```bash
+bin/console encrypt:database status
+bin/console encrypt:database rotate --dry-run
+```
+
+`status` lists the key ID of every stored value; any value under a retired key ID, or any `plaintext` row you did
+not expect, was missed. Run `rotate` to fix it, then check `status` again. 2.0 also ignored mapped schemas, so
+tables of the same name in different schemas could be processed together; check those tables as well.
+
+### Behaviour that changes
+
+- `encrypt()` always encrypts. 2.0 returned a value shaped like ciphertext unchanged. Code that calls an
+  encryptor directly and relied on that, for instance by calling `encrypt()` on a value that may already be encrypted, should test the value with
+  `CiphertextEnvelope::looksLikeCiphertext()` first. Mapped fields and encrypted types gain the fix and need no
+  change.
+- A blind index is recomputed when its source field changes, and on any other flush a missing (null) hash is
+  filled in. An existing hash is never replaced while its source is unchanged; run `encrypt:blind-index` to
+  refresh hashes, also after a key or name change. A missing hash is filled in on the next update of the entity, so
+  if the index column is unique and another row already has that value, that flush fails with a unique violation.
+  Run `encrypt:blind-index` first to find such duplicates.
+- `BlindIndexQueryHelper::criteria()` returns a list of hashes (an `IN`) only while `retired_blind_index_keys` are
+  configured. Without them it returns one hash per field, as before.
+- `encrypt:database` also covers `encrypted_text` columns, skips values that are already current, locks the rows of
+  each batch, and needs `doctrine/dbal` 3.8 (now required). It also supports association identifiers, and `decrypt`
+  stops on a value that a text column cannot hold instead of writing it. It needs the tables of entities with
+  `encrypted_text` columns to exist, and `decrypt` decrypts those columns too.
+- `encrypt:database` refuses `encrypt`, `decrypt` and `rotate` when, in one single-table hierarchy, a column is
+  encrypted in one class and mapped unencrypted in another. 2.0 encrypted the rows of the unencrypted class.
+  Map the column alike in the whole hierarchy. `status` still works.
+- The bundle registers `encrypted_<type>` globally at boot. A type of that name declared under `doctrine.dbal.types`
+  or tagged `doctrine.dbal.type` wins. An application that calls `Type::addType('encrypted_string', ...)` in code
+  after boot now gets a "type already exists" error, and code guarded by `Type::hasType()` silently gets the
+  bundle's type. Declare your type under `doctrine.dbal.types`, or rename it.
+- On DBAL 3 with PostgreSQL, `encrypted_text` carries a column comment, so the next schema diff adds one. Apply it
+  with your usual migration; it changes no data.
+
+### Optional next steps
+
+- [Strict mode](README.md#strict-mode-and-per-value-keys): set `allow_plaintext: false` once `encrypt:database
+  status` shows no plaintext values.
+- [Named blind indexes](README.md#searching-encrypted-values): add `name:` to a `#[BlindIndex]` so equal values in
+  two columns no longer hash alike. It changes every hash of that index, so rebuild with `encrypt:blind-index`.
+- [Binding](README.md#binding-a-value-to-its-place): bind a field to its table or row with `bind:`. It changes what
+  existing values are bound to; follow [the procedure](README.md#changing-what-a-value-is-bound-to) first.
+- [Encrypted types](README.md#encrypted-types), [named keys](README.md#named-keys) and [a KMS](README.md#using-a-kms).
+- `derive_value_keys: true` only once every instance, including workers, runs 2.1: 2.0 cannot read those values.
+  Each value is about 48 characters longer, so check fixed-length columns first.
+
 ## Upgrading from 1.x to 2.0
 
 2.0 changes no PHP API, so application code stays as it is. What changed are three defaults that 1.x left

@@ -12,12 +12,21 @@ final readonly class EncryptedJsonCodec
     public const WRAPPER_KEY = '__doctrine_encrypted';
     public const VERSION = 1;
 
-    public function __construct(private EncryptorInterface $encryptor)
+    /** @param bool $allowPlaintext whether a stored array that is not an encrypted wrapper is read as it is */
+    public function __construct(
+        private EncryptorInterface $encryptor,
+        private bool $allowPlaintext = true,
+    ) {
+    }
+
+    /** Returns a codec that encrypts with another encryptor, such as the one of a named key. */
+    public function withEncryptor(EncryptorInterface $encryptor): self
     {
+        return new self($encryptor, $this->allowPlaintext);
     }
 
     /** @return array<string, array{version: int, ciphertext: string}>|null */
-    public function encrypt(mixed $value, string $columnName, string $context): ?array
+    public function encrypt(#[\SensitiveParameter] mixed $value, string $columnName, string $context): ?array
     {
         if (null === $value) {
             return null;
@@ -25,10 +34,6 @@ final readonly class EncryptedJsonCodec
 
         if (!is_array($value)) {
             throw new EncryptException(sprintf('Cannot encrypt JSON value at %s: expected array or null.', $context));
-        }
-
-        if ($this->isEncryptedWrapper($value)) {
-            return $value;
         }
 
         $this->assertSupportedArrayValues($value, $context);
@@ -56,6 +61,10 @@ final readonly class EncryptedJsonCodec
         }
 
         if (!$this->isEncryptedWrapper($value)) {
+            if (!$this->allowPlaintext) {
+                throw new EncryptException(sprintf('Cannot decrypt JSON value at %s: it is not encrypted and plaintext is refused. Run "encrypt:database encrypt", or set "allow_plaintext: true" while migrating.', $context));
+            }
+
             return $value;
         }
 
@@ -90,7 +99,7 @@ final readonly class EncryptedJsonCodec
             && str_ends_with($wrapper['ciphertext'], DoctrineEncryptListenerInterface::ENCRYPTED_SUFFIX);
     }
 
-    public function encodeJson(mixed $value, string $context): string
+    public function encodeJson(#[\SensitiveParameter] mixed $value, string $context): string
     {
         try {
             return json_encode($value, \JSON_THROW_ON_ERROR);
@@ -99,7 +108,7 @@ final readonly class EncryptedJsonCodec
         }
     }
 
-    public function decodeJson(mixed $value, string $context): mixed
+    public function decodeJson(#[\SensitiveParameter] mixed $value, string $context): mixed
     {
         if (null === $value) {
             return null;
@@ -117,7 +126,7 @@ final readonly class EncryptedJsonCodec
     }
 
     /** @param array<mixed> $value */
-    private function assertSupportedArrayValues(array $value, string $context): void
+    private function assertSupportedArrayValues(#[\SensitiveParameter] array $value, string $context): void
     {
         foreach ($value as $item) {
             if (is_object($item) || is_resource($item)) {

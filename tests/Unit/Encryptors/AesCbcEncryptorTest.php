@@ -35,6 +35,13 @@ class AesCbcEncryptorTest extends \PHPUnit\Framework\TestCase
         $this->assertStringStartsWith('SSEB1:cbc:', $result);
         $this->assertTrue('<ENC>' === $encryptor->decrypt($result));
 
+        // Assert that ciphertext submitted as plaintext is encrypted again rather than stored verbatim.
+        $leaked = $encryptor->encrypt('leaked');
+        $this->assertIsString($leaked);
+        $result = $encryptor->encrypt($leaked);
+        $this->assertNotSame($leaked, $result);
+        $this->assertSame($leaked, $encryptor->decrypt($result));
+
         // Assert that an encrypted then decrypted value returns the original value;
         $value = 'Honey, where are my pants?';
         $encryptedValue = $encryptor->encrypt($value);

@@ -10,7 +10,7 @@ namespace Kyzegs\DoctrineEncryptionBundle\Encryptors;
 interface EncryptorInterface
 {
     /** @deprecated Encryption keys should be supplied through KeyProviderInterface. */
-    public function setSecretKey(string $key): void;
+    public function setSecretKey(#[\SensitiveParameter] string $key): void;
 
     /**
      * Must accept data and return encrypted data.
@@ -19,7 +19,7 @@ interface EncryptorInterface
      *
      * @return string|null Encrypted string
      */
-    public function encrypt(?string $data, ?string $columnName = null): ?string;
+    public function encrypt(#[\SensitiveParameter] ?string $data, ?string $columnName = null): ?string;
 
     /**
      * Must accept data and return decrypted data.

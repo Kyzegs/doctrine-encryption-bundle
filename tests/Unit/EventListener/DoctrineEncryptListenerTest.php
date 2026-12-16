@@ -4,20 +4,30 @@ declare(strict_types=1);
 
 namespace Kyzegs\DoctrineEncryptionBundle\Tests\Unit\EventListener;
 
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Id\AssignedGenerator;
 use Doctrine\ORM\Mapping\ClassMetadata;
+use Doctrine\ORM\Mapping\ClassMetadataFactory;
 use Doctrine\ORM\UnitOfWork;
 use Doctrine\Persistence\Event\LifecycleEventArgs;
 use Doctrine\Persistence\Mapping\RuntimeReflectionService;
 use Kyzegs\DoctrineEncryptionBundle\Annotations\Encrypted;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexUpdater;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesGcmEncryptor;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\CiphertextEnvelope;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorRegistry;
 use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListener;
+use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 use Kyzegs\DoctrineEncryptionBundle\Hashers\BlindIndexHasherInterface;
+use Kyzegs\DoctrineEncryptionBundle\Key\StaticKeyProvider;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\EventDispatcher\EventDispatcher;
 
 class DoctrineEncryptListenerTest extends TestCase
 {
@@ -84,6 +94,91 @@ class DoctrineEncryptListenerTest extends TestCase
         self::assertSame([], $encryptor->decryptCalls);
     }
 
+    public function testEncryptsWithTheNamedKeyOfAField(): void
+    {
+        $entity = new EntityWithNamedKey('plain-secret', ['plain' => true]);
+        $meta = $this->createFlatMetadata(EntityWithNamedKey::class, ['secret' => 'string', 'data' => 'json']);
+        $unitOfWork = $this->createStub(UnitOfWork::class);
+        $unitOfWork->method('getEntityChangeSet')->willReturn(['secret' => [null, 'plain-secret'], 'data' => [null, ['plain' => true]]]);
+        $objectManager = $this->createStub(EntityManagerInterface::class);
+        $objectManager->method('getClassMetadata')->willReturn($meta);
+        $objectManager->method('getUnitOfWork')->willReturn($unitOfWork);
+
+        $encryptor = new AesGcmEncryptor(new EventDispatcher());
+        $encryptor->setKeyProvider(new StaticKeyProvider(base64_encode(str_repeat('a', 32)), 'main', ['archive-id' => base64_encode(str_repeat('b', 32))]));
+        $listener = new TestableDoctrineEncryptListener(
+            $encryptor,
+            false,
+            new BlindIndexMetadataProvider(),
+            new BlindIndexUpdater($this->createStub(BlindIndexHasherInterface::class)),
+            new EncryptedFieldMetadataProvider([Encrypted::class]),
+            new EncryptedJsonCodec($encryptor),
+            new EncryptorRegistry($encryptor, ['archive' => 'archive-id']),
+        );
+
+        self::assertTrue($listener->process($objectManager, $entity, true));
+        self::assertIsString($entity->secret);
+        self::assertSame('archive-id', CiphertextEnvelope::decodeValue($entity->secret)?->keyId);
+        self::assertIsArray($entity->data);
+        self::assertSame('archive-id', CiphertextEnvelope::decodeValue($entity->data[EncryptedJsonCodec::WRAPPER_KEY]['ciphertext'])?->keyId);
+    }
+
+    public function testRefusesToBindAValueToARowWithoutIdentifier(): void
+    {
+        $entity = new RowBoundEntity('plain-secret');
+        $meta = $this->createFlatMetadata(RowBoundEntity::class, ['secret' => 'string'], true);
+        $unitOfWork = $this->createStub(UnitOfWork::class);
+        $unitOfWork->method('getEntityChangeSet')->willReturn(['secret' => [null, 'plain-secret']]);
+        $objectManager = $this->createStub(EntityManagerInterface::class);
+        $objectManager->method('getClassMetadata')->willReturn($meta);
+        $objectManager->method('getUnitOfWork')->willReturn($unitOfWork);
+        $objectManager->method('getMetadataFactory')->willReturn($this->createStub(ClassMetadataFactory::class));
+        $connection = $this->createStub(Connection::class);
+        $connection->method('getDatabasePlatform')->willReturn($this->createStub(AbstractPlatform::class));
+        $objectManager->method('getConnection')->willReturn($connection);
+
+        $this->expectException(EncryptException::class);
+        $this->expectExceptionMessage('"row_bound.secret" is bound to its row, whose identifier is not known yet');
+        $this->createListener(new RecordingEncryptor())->process($objectManager, $entity, true);
+    }
+
+    public function testNamesATypedColumnForANonScalarValue(): void
+    {
+        $entity = new EntityWithNamedKey(new \DateTimeImmutable(), null);
+        $meta = $this->createFlatMetadata(EntityWithNamedKey::class, ['secret' => 'string', 'data' => 'json']);
+        $unitOfWork = $this->createStub(UnitOfWork::class);
+        $unitOfWork->method('getEntityChangeSet')->willReturn(['secret' => [null, $entity->secret]]);
+        $objectManager = $this->createStub(EntityManagerInterface::class);
+        $objectManager->method('getClassMetadata')->willReturn($meta);
+        $objectManager->method('getUnitOfWork')->willReturn($unitOfWork);
+
+        $this->expectException(EncryptException::class);
+        $this->expectExceptionMessage('Map it to a typed "encrypted_*" column');
+        $this->createListener(new RecordingEncryptor())->process($objectManager, $entity, true);
+    }
+
+    /**
+     * @param class-string          $className
+     * @param array<string, string> $fields    Doctrine types indexed by field
+     *
+     * @return ClassMetadata<object>
+     */
+    private function createFlatMetadata(string $className, array $fields, bool $withIdentifier = false): ClassMetadata
+    {
+        $meta = new ClassMetadata($className);
+        if ($withIdentifier) {
+            $meta->setPrimaryTable(['name' => 'row_bound']);
+            $meta->mapField(['fieldName' => 'id', 'type' => 'string', 'id' => true]);
+            $meta->setIdGenerator(new AssignedGenerator());
+        }
+        foreach ($fields as $field => $type) {
+            $meta->mapField(['fieldName' => $field, 'type' => $type, 'columnName' => $field]);
+        }
+        $meta->wakeupReflection(new RuntimeReflectionService());
+
+        return $meta;
+    }
+
     /** @param ClassMetadata<object> $meta */
     private function createObjectManager(ClassMetadata $meta, UnitOfWork $unitOfWork): EntityManagerInterface
     {
@@ -105,7 +200,7 @@ class DoctrineEncryptListenerTest extends TestCase
             $encryptor,
             $isDisabled,
             new BlindIndexMetadataProvider(),
-            new BlindIndexUpdater($this->createMock(BlindIndexHasherInterface::class)),
+            new BlindIndexUpdater($this->createStub(BlindIndexHasherInterface::class)),
             new EncryptedFieldMetadataProvider([Encrypted::class]),
             new EncryptedJsonCodec($encryptor),
         );
@@ -184,6 +279,29 @@ class EncryptedAddress
     public function __construct(
         #[Encrypted]
         public ?string $secret,
+    ) {
+    }
+}
+
+class EntityWithNamedKey
+{
+    /** @param array<mixed>|mixed $data */
+    public function __construct(
+        #[Encrypted(key: 'archive')]
+        public mixed $secret,
+        #[Encrypted(format: Encrypted::FORMAT_JSON, key: 'archive')]
+        public mixed $data,
+    ) {
+    }
+}
+
+class RowBoundEntity
+{
+    public ?string $id = null;
+
+    public function __construct(
+        #[Encrypted(bind: Encrypted::BIND_ROW)]
+        public mixed $secret,
     ) {
     }
 }
