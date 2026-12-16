@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Kyzegs\DoctrineEncryptionBundle\Mapping;
 
+use Doctrine\DBAL\Types\Type;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\Mapping\ClassMetadataFactory;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
+use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedType;
 
 final readonly class EncryptedFieldMetadataProvider
 {
@@ -47,8 +49,13 @@ final readonly class EncryptedFieldMetadataProvider
                 continue;
             }
 
+            $type = (string) $this->getMappingValue($mapping, 'type');
+            if (Type::hasType($type) && Type::getType($type) instanceof EncryptedType) {
+                throw new EncryptException(sprintf('Field "%s:%s" is encrypted, and so is its Doctrine type "%s", which would encrypt it twice. Remove one of the two.', $classMetadata->getName(), $fieldName, $type));
+            }
+
             $format = $this->resolve($classMetadata, $fieldName, 'formats', $attribute?->format, $mappingFormat);
-            if (Encrypted::FORMAT_JSON === $format && 'json' !== $this->getMappingValue($mapping, 'type')) {
+            if (Encrypted::FORMAT_JSON === $format && 'json' !== $type) {
                 throw new EncryptException(sprintf('Encrypted JSON field "%s:%s" must use Doctrine type "json".', $classMetadata->getName(), $fieldName));
             }
 

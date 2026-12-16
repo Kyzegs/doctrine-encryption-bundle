@@ -67,6 +67,17 @@ final class Configuration implements ConfigurationInterface
                         ->end()
                     ->end()
                 ->end()
+                ->arrayNode('types')
+                    ->info('Further encrypted Doctrine types, by name, for columns encrypted with a named key or bound to a context of their own. Every built-in type is available as "encrypted_<type>" already.')
+                    ->useAttributeAsKey('name')
+                    ->arrayPrototype()
+                        ->children()
+                            ->scalarNode('type')->isRequired()->cannotBeEmpty()->info('The Doctrine type of the plaintext, such as "string", "date_immutable" or a custom type.')->end()
+                            ->scalarNode('key')->defaultNull()->info('The name of a key under "keys". The default key when omitted.')->end()
+                            ->scalarNode('context')->defaultNull()->info('The associated data a value is bound to, so it cannot be read through another type. "type:<name>" when omitted.')->end()
+                        ->end()
+                    ->end()
+                ->end()
                 ->scalarNode('blind_index_key')
                     ->defaultValue(null)
                     ->info('Required only when an entity maps a blind index. Must differ from "encrypt_key".')
@@ -152,6 +163,11 @@ final class Configuration implements ConfigurationInterface
                             throw new \InvalidArgumentException(sprintf('The named key "%s" needs an "encrypt_key" unless "key_provider_service" is set.', $name));
                         }
                         $keyIds[$key['key_id']] = true;
+                    }
+                    foreach ($config['types'] as $name => $type) {
+                        if (null !== $type['key'] && !isset($config['keys'][$type['key']])) {
+                            throw new \InvalidArgumentException(sprintf('The encrypted type "%s" uses the key "%s", which is not configured under "keys".', $name, $type['key']));
+                        }
                     }
 
                     return $config;

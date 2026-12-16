@@ -7,7 +7,9 @@ namespace Kyzegs\DoctrineEncryptionBundle;
 use Kyzegs\DoctrineEncryptionBundle\DependencyInjection\Configuration;
 use Kyzegs\DoctrineEncryptionBundle\DependencyInjection\DoctrineEncryptionExtension;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedTextType;
+use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedType;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\ContainerInterface;
@@ -37,6 +39,14 @@ class DoctrineEncryptionBundle extends AbstractBundle
         $container->prependExtensionConfig('doctrine', [
             'dbal' => ['types' => [EncryptedTextType::NAME => EncryptedTextType::class]],
         ]);
+
+        // Doctrine registers the types declared there when it first connects, which may follow boot(), so one named like
+        // a configured encrypted type would silently replace it.
+        $declared = array_merge(...array_map(static fn (array $config): array => array_keys($config['dbal']['types'] ?? []), $container->getExtensionConfig('doctrine')));
+        $configured = array_merge(...array_map(static fn (array $config): array => array_keys($config['types'] ?? []), $container->getExtensionConfig('doctrine_encryption')));
+        if ([] !== $clashes = array_intersect($configured, $declared)) {
+            throw new \InvalidArgumentException(sprintf('The encrypted type "%s" is declared under "doctrine.dbal.types" as well. Choose another name under "doctrine_encryption.types".', reset($clashes)));
+        }
     }
 
     public function boot(): void
@@ -46,12 +56,19 @@ class DoctrineEncryptionBundle extends AbstractBundle
         if ($this->container instanceof ContainerInterface && $this->container->has(EncryptorInterface::class)) {
             $encryptor = $this->container->get(EncryptorInterface::class);
             EncryptedTextType::setEncryptor($encryptor instanceof EncryptorInterface ? $encryptor : null);
+            $encryptors = $this->container->get(EncryptorRegistry::class);
+            if ($encryptors instanceof EncryptorRegistry) {
+                /** @var array<string, array{type: string, key: ?string, context: ?string}> $types */
+                $types = $this->container->getParameter('doctrine_encryption.types');
+                EncryptedType::register($encryptors, $types);
+            }
         }
     }
 
     public function shutdown(): void
     {
         EncryptedTextType::setEncryptor(null);
+        EncryptedType::unsetEncryptors();
 
         parent::shutdown();
     }

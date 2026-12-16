@@ -50,7 +50,9 @@ return static function (ContainerConfigurator $container): void {
         ->public();
 
     $services->set(EncryptorRegistry::class)
-        ->args([service(EncryptorInterface::class), param('doctrine_encryption.keys')]);
+        ->args([service(EncryptorInterface::class), param('doctrine_encryption.keys')])
+        // Fetched by the bundle's boot() for the encrypted DBAL types.
+        ->public();
 
     $services->set(BlindIndexHasherInterface::class, HmacBlindIndexHasher::class)
         ->args([param('doctrine_encryption.blind_index_key'), param('doctrine_encryption.retired_blind_index_keys')]);

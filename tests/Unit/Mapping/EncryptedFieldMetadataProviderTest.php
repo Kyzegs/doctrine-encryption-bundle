@@ -12,8 +12,11 @@ use Doctrine\ORM\Mapping\ClassMetadataFactory;
 use Doctrine\Persistence\Mapping\RuntimeReflectionService;
 use Kyzegs\DoctrineEncryptionBundle\Annotations\Encrypted;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted as EncryptedAttribute;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
+use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedType;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -67,6 +70,21 @@ final class EncryptedFieldMetadataProviderTest extends TestCase
 
         self::assertSame(EncryptedAttribute::FORMAT_JSON, $fields['jsonAttributeField']->getFormat());
         self::assertSame(EncryptedAttribute::FORMAT_JSON, $fields['externalJsonField']->getFormat());
+    }
+
+    public function testRejectsAFieldEncryptedByItsTypeAsWell(): void
+    {
+        EncryptedType::register(new EncryptorRegistry($this->createStub(EncryptorInterface::class)), []);
+        $metadata = $this->metadata(['attributeField' => ['type' => 'encrypted_string']]);
+
+        try {
+            $this->expectException(EncryptException::class);
+            $this->expectExceptionMessage('is encrypted, and so is its Doctrine type "encrypted_string", which would encrypt it twice');
+
+            (new EncryptedFieldMetadataProvider([Encrypted::class]))->getForClassMetadata($metadata);
+        } finally {
+            EncryptedType::unsetEncryptors();
+        }
     }
 
     public function testRejectsJsonFormatOnNonJsonDoctrineField(): void

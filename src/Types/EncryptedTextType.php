@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Kyzegs\DoctrineEncryptionBundle\Types;
 
 use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Types\Type;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
@@ -58,6 +59,15 @@ class EncryptedTextType extends Type
     public function getName(): string
     {
         return self::NAME;
+    }
+
+    /**
+     * DBAL 3 compares a column without inline comments, as on PostgreSQL, by its type too, and without this comment
+     * reads the CLOB back as a text column, so every schema diff altered it. Other platforms keep their schema.
+     */
+    public function requiresSQLCommentHint(AbstractPlatform $platform): bool
+    {
+        return $platform instanceof PostgreSQLPlatform;
     }
 
     private function toStringOrNull(mixed $value, string $operation): ?string

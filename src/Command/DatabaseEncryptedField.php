@@ -8,11 +8,13 @@ namespace Kyzegs\DoctrineEncryptionBundle\Command;
 final readonly class DatabaseEncryptedField
 {
     /**
-     * @param string                    $column         the column name, as printed
-     * @param string                    $sqlColumn      the column name, as used in SQL
-     * @param \Closure(?string): string $associatedData gives the associated data for a row identifier from RowIdentifier
-     * @param bool                      $rowBound       whether the associated data needs the row identifier
-     * @param string|null               $key            the name of the key under "keys" to encrypt with
+     * @param string                     $column         the column name, as printed
+     * @param string                     $sqlColumn      the column name, as used in SQL
+     * @param \Closure(?string): ?string $associatedData gives the associated data for a row identifier from RowIdentifier,
+     *                                                   or null for the encryptor's default
+     * @param bool                       $rowBound       whether the associated data needs the row identifier
+     * @param string|null                $key            the name of the key under "keys" to encrypt with
+     * @param bool                       $typed          whether an EncryptedType encrypts the column
      */
     public function __construct(
         public string $column,
@@ -21,6 +23,7 @@ final readonly class DatabaseEncryptedField
         public \Closure $associatedData,
         public bool $rowBound = false,
         public ?string $key = null,
+        public bool $typed = false,
     ) {
     }
 

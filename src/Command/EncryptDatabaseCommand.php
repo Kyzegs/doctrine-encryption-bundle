@@ -6,10 +6,13 @@ namespace Kyzegs\DoctrineEncryptionBundle\Command;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Types\Type;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
+use Doctrine\ORM\Utility\PersisterHelper;
 use Doctrine\Persistence\ManagerRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\CiphertextEnvelope;
@@ -21,6 +24,8 @@ use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListenerInterfa
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\RowIdentifier;
+use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedTextType;
+use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedType;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -137,34 +142,44 @@ final class EncryptDatabaseCommand extends Command
                 continue;
             }
 
-            $encryptedFields = $this->encryptedFieldMetadataProvider->getForClassMetadata($metadata, $metadataFactory);
-            if ([] === $encryptedFields) {
+            $fields = [];
+            foreach ($this->encryptedFieldMetadataProvider->getForClassMetadata($metadata, $metadataFactory) as $field => $encryptedField) {
+                $fields[$field] = [$encryptedField->getFormat(), static fn (?string $rowId): string => $encryptedField->getAssociatedData($rowId) ?? $field, $encryptedField->isRowBound(), $encryptedField->getKey(), false];
+            }
+            foreach ($metadata->getFieldNames() as $field) {
+                $type = Type::getType((string) $metadata->getTypeOfField($field));
+                // A field encrypted by its Doctrine type is bound to the type rather than to the field.
+                if (!isset($fields[$field]) && ($type instanceof EncryptedType || $type instanceof EncryptedTextType)) {
+                    $associatedData = $type instanceof EncryptedType ? $type->getAssociatedData() : null;
+                    $fields[$field] = [Encrypted::FORMAT_SCALAR, static fn (): ?string => $associatedData, false, $type instanceof EncryptedType ? $type->getKey() : null, $type instanceof EncryptedType];
+                }
+            }
+            if ([] === $fields) {
                 continue;
             }
 
-            $identifiers = [];
-            foreach ($metadata->getIdentifierFieldNames() as $field) {
-                if (!$metadata->hasField($field)) {
-                    throw new EncryptException(sprintf('Entity "%s" uses an association identifier, which encrypt:database cannot safely update.', $metadata->getName()));
-                }
-                $identifiers[$quoteStrategy->getColumnName($field, $metadata, $platform)] = Type::getType((string) $metadata->getTypeOfField($field));
-            }
+            // Both list the columns of an association identifier as well, in the same order.
+            $identifiers = array_combine(
+                $quoteStrategy->getIdentifierColumnNames($metadata, $platform),
+                array_map(static fn (string $column): Type => Type::getType(PersisterHelper::getTypeOfColumn($column, $metadata, $entityManager)), $metadata->getIdentifierColumnNames()),
+            );
 
             if ([] === $identifiers) {
                 throw new EncryptException(sprintf('Entity "%s" has no mapped identifier.', $metadata->getName()));
             }
 
-            foreach ($encryptedFields as $field => $encryptedField) {
+            foreach ($fields as $field => [$format, $associatedData, $rowBound, $encryptionKey, $typed]) {
                 $sqlTable = $quoteStrategy->getTableName($this->encryptedFieldMetadataProvider->getTableMetadata($metadata, $field, $metadataFactory), $platform);
                 $key = $sqlTable."\0".implode(',', array_keys($identifiers));
                 $tables[$key] ??= new EncryptedDatabaseTable($this->encryptedFieldMetadataProvider->getTableName($metadata, $field, $metadataFactory), $identifiers, $sqlTable);
                 $tables[$key]->addField(new DatabaseEncryptedField(
                     column: $metadata->getColumnName($field),
                     sqlColumn: $quoteStrategy->getColumnName($field, $metadata, $platform),
-                    format: $encryptedField->getFormat(),
-                    associatedData: static fn (?string $rowId): string => $encryptedField->getAssociatedData($rowId) ?? $field,
-                    rowBound: $encryptedField->isRowBound(),
-                    key: $encryptedField->getKey(),
+                    format: $format,
+                    associatedData: $associatedData,
+                    rowBound: $rowBound,
+                    key: $encryptionKey,
+                    typed: $typed,
                 ));
             }
         }
@@ -278,6 +293,9 @@ final class EncryptDatabaseCommand extends Command
 
             $value = $values[$column];
             $newValue = $this->transformValue($value, $field, ($field->associatedData)($rowId), $operation);
+            if (DatabaseOperation::DECRYPT === $operation && $newValue !== $value) {
+                $this->assertStorable($newValue, $field, $table, $connection->getDatabasePlatform());
+            }
             if ($newValue !== $value) {
                 $assignments[] = $field->sqlColumn.' = ?';
                 $parameters[] = $newValue;
@@ -305,7 +323,7 @@ final class EncryptDatabaseCommand extends Command
         return true;
     }
 
-    private function transformValue(mixed $value, DatabaseEncryptedField $field, string $associatedData, DatabaseOperation $operation): mixed
+    private function transformValue(mixed $value, DatabaseEncryptedField $field, ?string $associatedData, DatabaseOperation $operation): mixed
     {
         if (null === $value) {
             return null;
@@ -313,7 +331,7 @@ final class EncryptDatabaseCommand extends Command
 
         $encryptor = null === $field->key ? $this->encryptor : $this->encryptorRegistry->get($field->key);
         if (Encrypted::FORMAT_JSON === $field->format) {
-            return $this->transformJsonValue($value, $encryptor, $associatedData, $operation);
+            return $this->transformJsonValue($value, $encryptor, (string) $associatedData, $operation);
         }
 
         if (DatabaseOperation::ROTATE === $operation) {
@@ -328,6 +346,22 @@ final class EncryptDatabaseCommand extends Command
             // A plaintext value has nothing to decrypt, and strict mode would refuse it.
             DatabaseOperation::DECRYPT => str_ends_with($value, DoctrineEncryptListenerInterface::ENCRYPTED_SUFFIX) ? $encryptor->decrypt($value, $associatedData) : $value,
         };
+    }
+
+    /**
+     * PostgreSQL cuts text off at a NUL byte, and an encrypted type's text column on another platform may refuse or
+     * mangle what is not UTF-8, such as an encrypted blob. Other columns held such values before they were encrypted.
+     */
+    private function assertStorable(mixed $plaintext, DatabaseEncryptedField $field, EncryptedDatabaseTable $table, AbstractPlatform $platform): void
+    {
+        if (!is_string($plaintext)) {
+            return;
+        }
+
+        $nul = str_contains($plaintext, "\0");
+        if (($nul && $platform instanceof PostgreSQLPlatform) || ($field->typed && ($nul || !mb_check_encoding($plaintext, 'UTF-8')))) {
+            throw new EncryptException(sprintf('The decrypted value of "%s.%s" is binary, which its text column cannot hold. It was left encrypted; clear or move it before decrypting.', $table->name, $field->column));
+        }
     }
 
     private function transformJsonValue(mixed $value, EncryptorInterface $encryptor, string $associatedData, DatabaseOperation $operation): mixed
@@ -352,7 +386,7 @@ final class EncryptDatabaseCommand extends Command
     }
 
     /** Rotation rewrites only what the encryptor would write differently, so an interrupted run resumes where it stopped. */
-    private function isCurrent(EncryptorInterface $encryptor, string $ciphertext, string $associatedData): bool
+    private function isCurrent(EncryptorInterface $encryptor, string $ciphertext, ?string $associatedData): bool
     {
         return method_exists($encryptor, 'isCurrent') && $encryptor->isCurrent($ciphertext, $associatedData);
     }

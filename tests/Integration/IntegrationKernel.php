@@ -15,6 +15,7 @@ use Symfony\Component\HttpKernel\Kernel;
 final class IntegrationKernel extends Kernel
 {
     public const BLIND_INDEX_KEY = 'a-distinct-blind-index-test-key';
+    public const FINANCIAL_KEY = 'k1m7c9QkTrZpN5u3l2l9Rr0b1JmM2y7zq0x8u6w4v2s=';
 
     public function __construct(
         string $environment,
@@ -66,6 +67,8 @@ final class IntegrationKernel extends Kernel
                 'blind_index_key' => $blindIndexKey,
                 'retired_blind_index_keys' => $retiredBlindIndexKeys,
                 'key_id' => 'integration',
+                'keys' => ['financial' => ['encrypt_key' => self::FINANCIAL_KEY, 'key_id' => 'financial']],
+                'types' => ['user_iban' => ['type' => 'string', 'key' => 'financial', 'context' => 'user.iban']],
             ], static fn (mixed $value): bool => null !== $value));
 
             if ($registerServices instanceof \Closure) {
@@ -83,7 +86,7 @@ final class IntegrationKernel extends Kernel
         );
         $fingerprint = implode('', array_map(static fn (string $file): string => (string) md5_file($file), $sources));
 
-        return sys_get_temp_dir().'/kyzegs-doctrine-encryption-bundle/cache-'.md5($fingerprint.($this->blindIndexKey ?? 'no-blind-index-key').implode(',', $this->retiredBlindIndexKeys).serialize($this->encryptionConfig));
+        return sys_get_temp_dir().'/kyzegs-doctrine-encryption-bundle/cache-'.md5($fingerprint.($this->blindIndexKey ?? 'no-blind-index-key').implode(',', $this->retiredBlindIndexKeys).serialize($this->encryptionConfig).($this->registerServices instanceof \Closure ? new \ReflectionFunction($this->registerServices) : ''));
     }
 
     public function getLogDir(): string

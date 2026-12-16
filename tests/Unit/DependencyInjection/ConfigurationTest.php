@@ -81,6 +81,21 @@ final class ConfigurationTest extends TestCase
             'blind_index_key' => self::MEDICAL_KEY,
             'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
         ], 'must differ from "encrypt_key" and every named key'];
+        yield 'type with an unknown key' => [['types' => ['user_iban' => ['type' => 'string', 'key' => 'medical']]], 'The encrypted type "user_iban" uses the key "medical", which is not configured'];
+    }
+
+    public function testEncryptedTypesAreAccepted(): void
+    {
+        $config = $this->process([
+            'encrypt_key' => self::ENCRYPT_KEY,
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+            'types' => ['diagnosis' => ['type' => 'text', 'key' => 'medical', 'context' => 'patient.diagnosis'], 'birthday' => ['type' => 'date_immutable']],
+        ]);
+
+        self::assertSame([
+            'diagnosis' => ['type' => 'text', 'key' => 'medical', 'context' => 'patient.diagnosis'],
+            'birthday' => ['type' => 'date_immutable', 'key' => null, 'context' => null],
+        ], $config['types']);
     }
 
     public function testBlindIndexKeyIsOptionalForApplicationsWithoutBlindIndexes(): void

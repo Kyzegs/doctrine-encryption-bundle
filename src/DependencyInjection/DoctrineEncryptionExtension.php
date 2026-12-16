@@ -52,6 +52,7 @@ final class DoctrineEncryptionExtension extends Extension
         // Named keys are found by ID like retired ones, so the key provider holds them all in one map.
         $container->setParameter('doctrine_encryption.decryption_keys', $config['decryption_keys'] + array_column($config['keys'], 'encrypt_key', 'key_id'));
         $container->setParameter('doctrine_encryption.keys', array_map(static fn (array $key): string => $key['key_id'], $config['keys']));
+        $container->setParameter('doctrine_encryption.types', $config['types']);
         $container->setParameter('doctrine_encryption.blind_index_key', $config['blind_index_key']);
         $container->setParameter('doctrine_encryption.retired_blind_index_keys', $config['retired_blind_index_keys']);
         $container->setParameter('doctrine_encryption.default_associated_data', $config['default_associated_data']);
