@@ -4,10 +4,16 @@ declare(strict_types=1);
 
 namespace Kyzegs\DoctrineEncryptionBundle\Tests\Integration;
 
+use Doctrine\Common\EventManager;
+use Doctrine\DBAL\Configuration as DbalConfiguration;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\LockWaitTimeoutException;
+use Doctrine\DBAL\Types\TypeProvider;
+use Doctrine\DBAL\Types\TypeRegistry;
+use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Mapping\Driver\AttributeDriver;
 use Doctrine\ORM\Tools\SchemaTool;
 use Doctrine\Persistence\ManagerRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
@@ -15,10 +21,17 @@ use Kyzegs\DoctrineEncryptionBundle\Command\EncryptDatabaseCommand;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\AesGcmEncryptor;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
+use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 use Kyzegs\DoctrineEncryptionBundle\Key\StaticKeyProvider;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\ConnectionTypeFixture\AppCodeType;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\ConnectionTypeFixture\ConnectionTypedRecord;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\ConnectionTypeFixture\OtherEncryptedStringType;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedContact;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedRecord;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\MixedTableFixture\PublicDocument;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\MixedTableFixture\SecretDocument;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\SharedTableFixture\SharedSecret;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
@@ -128,6 +141,87 @@ final class EncryptDatabaseCommandTest extends KernelTestCase
             $concurrent->close();
             unlink($path);
         }
+    }
+
+    public function testADryRunHoldsNoTransactionOrLockTheApplicationWouldWaitOn(): void
+    {
+        $this->connection->insert('simple_secret', ['secret' => 'plain']);
+        $inTransaction = null;
+        $encryptor = new SideEffectEncryptor($this->encryptor(), function () use (&$inTransaction): void {
+            $inTransaction = $this->connection->isTransactionActive();
+        });
+
+        self::assertSame(Command::SUCCESS, $this->tester($encryptor)->execute(['direction' => 'encrypt', '--dry-run' => true]));
+
+        self::assertFalse($inTransaction);
+        self::assertSame('plain', $this->connection->fetchOne('SELECT secret FROM simple_secret'));
+    }
+
+    public function testAColumnEncryptedByOneClassButNotByAnotherOfItsTableIsNotWritten(): void
+    {
+        $entityManager = $this->entityManagerFor(__DIR__.'/MixedTableFixture');
+        $document = new PublicDocument();
+        $document->title = 'Title';
+        $document->body = 'press release';
+        $entityManager->persist($document);
+        $entityManager->flush();
+        $tester = new CommandTester(new EncryptDatabaseCommand($this->encryptor(), $this->registryOf($entityManager), new EncryptedFieldMetadataProvider([Encrypted::class])));
+
+        foreach (['encrypt', 'decrypt', 'rotate'] as $direction) {
+            try {
+                $tester->execute(['direction' => $direction, '--force' => true]);
+                self::fail('The column is not encrypted for every row.');
+            } catch (EncryptException $exception) {
+                self::assertSame(sprintf('Column "mixed_document.body" is encrypted by %s but not by %s, which shares its table in one inheritance hierarchy. Map it alike in both before running "encrypt:database %s".', SecretDocument::class, PublicDocument::class, $direction), $exception->getMessage());
+            }
+        }
+
+        self::assertSame('press release', $entityManager->getConnection()->fetchOne('SELECT body FROM mixed_document'));
+        self::assertSame(Command::SUCCESS, $tester->execute(['direction' => 'status']));
+        self::assertMatchesRegularExpression('/mixed_document\s+body\s+plaintext\s+-\s+1\s/', $tester->getDisplay());
+    }
+
+    public function testAnUnrelatedEntityMappingTheColumnUnencryptedDoesNotBlockEncryption(): void
+    {
+        $configuration = clone $this->entityManager->getConfiguration();
+        $configuration->setMetadataDriverImpl(new AttributeDriver([__DIR__.'/SharedTableFixture']));
+        $entityManager = new EntityManager($this->connection, $configuration);
+        (new SchemaTool($entityManager))->createSchema([$entityManager->getClassMetadata(SharedSecret::class)]);
+        $this->connection->insert('shared_secret', ['id' => 1, 'secret' => 'shared']);
+        $tester = new CommandTester(new EncryptDatabaseCommand($this->encryptor(), $this->registryOf($entityManager), new EncryptedFieldMetadataProvider([Encrypted::class])));
+
+        foreach (['encrypt', 'rotate'] as $direction) {
+            self::assertSame(Command::SUCCESS, $tester->execute(['direction' => $direction, '--force' => true]));
+        }
+
+        self::assertSame('shared', $this->encryptor()->decrypt((string) $this->connection->fetchOne('SELECT secret FROM shared_secret'), 'secret'));
+    }
+
+    /** DBAL 4.6 resolves types per connection, and DoctrineBundle 3.4 registers a type tagged "doctrine.dbal.type" there. */
+    public function testTypesAreResolvedThroughTheConnectionAndAnotherLibrarysTypeIsLeftAlone(): void
+    {
+        // @phpstan-ignore function.alreadyNarrowedType (DBAL < 4.6)
+        if (!method_exists(DbalConfiguration::class, 'getTypeProvider')) {
+            self::markTestSkipped('This DBAL resolves every type through the global registry.');
+        }
+
+        $entityManager = $this->entityManagerFor(__DIR__.'/ConnectionTypeFixture', new TypeRegistry([
+            'app_code' => new AppCodeType(),
+            'encrypted_string' => new OtherEncryptedStringType(),
+        ]));
+        // Binding the field to its row reads the identifier, of a type only the connection knows.
+        $entityManager->persist(new ConnectionTypedRecord('a1', 'Row Secret', 'label', 'their ciphertext'));
+        $entityManager->flush();
+        $entityManager->clear();
+        $tester = new CommandTester(new EncryptDatabaseCommand($this->encryptor(), $this->registryOf($entityManager), new EncryptedFieldMetadataProvider([Encrypted::class])));
+
+        foreach (['decrypt', 'encrypt', 'rotate'] as $direction) {
+            self::assertSame(Command::SUCCESS, $tester->execute(['direction' => $direction, '--force' => true]));
+            self::assertSame('their ciphertext', $entityManager->getConnection()->fetchOne('SELECT other_value FROM connection_typed_record'), $direction);
+        }
+        self::assertSame(Command::SUCCESS, $tester->execute(['direction' => 'status']));
+        self::assertStringNotContainsString('other_value', $tester->getDisplay());
+        self::assertSame('Row Secret', $entityManager->find(ConnectionTypedRecord::class, 'a1')?->secret);
     }
 
     public function testRotationRewritesOnlyValuesNotYetCurrent(): void
@@ -243,6 +337,31 @@ final class EncryptDatabaseCommandTest extends KernelTestCase
         self::assertInstanceOf(ManagerRegistry::class, $registry);
 
         return new CommandTester(new EncryptDatabaseCommand($encryptor, $registry, new EncryptedFieldMetadataProvider([Encrypted::class])));
+    }
+
+    /** The entities of one directory, on a database of their own, with the bundle's listener. */
+    private function entityManagerFor(string $directory, ?TypeProvider $types = null): EntityManagerInterface
+    {
+        $configuration = clone $this->entityManager->getConfiguration();
+        $configuration->setMetadataDriverImpl(new AttributeDriver([$directory]));
+        $connectionConfiguration = new DbalConfiguration();
+        if ($types instanceof TypeProvider) {
+            $connectionConfiguration->setTypeProvider($types);
+        }
+        $eventManager = $this->entityManager->getEventManager();
+        self::assertInstanceOf(EventManager::class, $eventManager);
+        $entityManager = new EntityManager(DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $connectionConfiguration), $configuration, $eventManager);
+        (new SchemaTool($entityManager))->createSchema($entityManager->getMetadataFactory()->getAllMetadata());
+
+        return $entityManager;
+    }
+
+    private function registryOf(EntityManagerInterface $entityManager): ManagerRegistry
+    {
+        $registry = $this->createStub(ManagerRegistry::class);
+        $registry->method('getManager')->willReturn($entityManager);
+
+        return $registry;
     }
 
     /** Encrypts with the given key, and reads values written with the integration key as well. */

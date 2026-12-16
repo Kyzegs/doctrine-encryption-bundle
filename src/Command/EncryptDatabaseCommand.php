@@ -24,6 +24,7 @@ use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListenerInterfa
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\RowIdentifier;
+use Kyzegs\DoctrineEncryptionBundle\Types\ConnectionTypes;
 use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedTextType;
 use Kyzegs\DoctrineEncryptionBundle\Types\EncryptedType;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -90,7 +91,7 @@ final class EncryptDatabaseCommand extends Command
             throw new EncryptException(sprintf('Manager "%s" is not a Doctrine ORM entity manager.', $managerName));
         }
 
-        $tables = $this->collectTables($entityManager);
+        $tables = $this->collectTables($entityManager, $operation?->value);
         if ([] === $tables) {
             $io->success('No encrypted fields were found.');
 
@@ -127,14 +128,21 @@ final class EncryptDatabaseCommand extends Command
         return Command::SUCCESS;
     }
 
-    /** @return list<EncryptedDatabaseTable> */
-    private function collectTables(EntityManagerInterface $entityManager): array
+    /**
+     * @param string|null $direction the direction that writes the tables, or null for status
+     *
+     * @return list<EncryptedDatabaseTable>
+     */
+    private function collectTables(EntityManagerInterface $entityManager, ?string $direction): array
     {
         $tables = [];
+        // Per inheritance hierarchy and column, the first class mapping it unencrypted, and the first mapping it encrypted.
+        $mappedBy = [];
         $metadataFactory = $entityManager->getMetadataFactory();
         // The names the ORM's own queries use: with the schema, and quoted only where the mapping says so.
         $quoteStrategy = $entityManager->getConfiguration()->getQuoteStrategy();
-        $platform = $entityManager->getConnection()->getDatabasePlatform();
+        $connection = $entityManager->getConnection();
+        $platform = $connection->getDatabasePlatform();
 
         /** @var ClassMetadata<object> $metadata */
         foreach ($metadataFactory->getAllMetadata() as $metadata) {
@@ -144,15 +152,16 @@ final class EncryptDatabaseCommand extends Command
 
             $fields = [];
             foreach ($this->encryptedFieldMetadataProvider->getForClassMetadata($metadata, $metadataFactory) as $field => $encryptedField) {
-                $fields[$field] = [$encryptedField->getFormat(), static fn (?string $rowId): string => $encryptedField->getAssociatedData($rowId) ?? $field, $encryptedField->isRowBound(), $encryptedField->getKey(), false];
+                $fields[$field] = new DatabaseEncryptedField($metadata->getColumnName($field), $quoteStrategy->getColumnName($field, $metadata, $platform), $encryptedField->getFormat(), static fn (?string $rowId): string => $encryptedField->getAssociatedData($rowId) ?? $field, $encryptedField->isRowBound(), $encryptedField->getKey());
             }
             foreach ($metadata->getFieldNames() as $field) {
-                $type = Type::getType((string) $metadata->getTypeOfField($field));
+                $type = isset($fields[$field]) ? null : ConnectionTypes::get($connection, (string) $metadata->getTypeOfField($field));
                 // A field encrypted by its Doctrine type is bound to the type rather than to the field.
-                if (!isset($fields[$field]) && ($type instanceof EncryptedType || $type instanceof EncryptedTextType)) {
+                if ($type instanceof EncryptedType || $type instanceof EncryptedTextType) {
                     $associatedData = $type instanceof EncryptedType ? $type->getAssociatedData() : null;
-                    $fields[$field] = [Encrypted::FORMAT_SCALAR, static fn (): ?string => $associatedData, false, $type instanceof EncryptedType ? $type->getKey() : null, $type instanceof EncryptedType];
+                    $fields[$field] = new DatabaseEncryptedField($metadata->getColumnName($field), $quoteStrategy->getColumnName($field, $metadata, $platform), Encrypted::FORMAT_SCALAR, static fn (): ?string => $associatedData, false, $type instanceof EncryptedType ? $type->getKey() : null, $type instanceof EncryptedType);
                 }
+                $mappedBy[$metadata->rootEntityName][$this->encryptedFieldMetadataProvider->getTableName($metadata, $field, $metadataFactory).'.'.$metadata->getColumnName($field)][(int) isset($fields[$field])] ??= $metadata->getName();
             }
             if ([] === $fields) {
                 continue;
@@ -161,26 +170,28 @@ final class EncryptDatabaseCommand extends Command
             // Both list the columns of an association identifier as well, in the same order.
             $identifiers = array_combine(
                 $quoteStrategy->getIdentifierColumnNames($metadata, $platform),
-                array_map(static fn (string $column): Type => Type::getType(PersisterHelper::getTypeOfColumn($column, $metadata, $entityManager)), $metadata->getIdentifierColumnNames()),
+                array_map(static fn (string $column): Type => ConnectionTypes::get($connection, PersisterHelper::getTypeOfColumn($column, $metadata, $entityManager)), $metadata->getIdentifierColumnNames()),
             );
 
             if ([] === $identifiers) {
                 throw new EncryptException(sprintf('Entity "%s" has no mapped identifier.', $metadata->getName()));
             }
 
-            foreach ($fields as $field => [$format, $associatedData, $rowBound, $encryptionKey, $typed]) {
+            foreach ($fields as $field => $databaseField) {
                 $sqlTable = $quoteStrategy->getTableName($this->encryptedFieldMetadataProvider->getTableMetadata($metadata, $field, $metadataFactory), $platform);
                 $key = $sqlTable."\0".implode(',', array_keys($identifiers));
                 $tables[$key] ??= new EncryptedDatabaseTable($this->encryptedFieldMetadataProvider->getTableName($metadata, $field, $metadataFactory), $identifiers, $sqlTable);
-                $tables[$key]->addField(new DatabaseEncryptedField(
-                    column: $metadata->getColumnName($field),
-                    sqlColumn: $quoteStrategy->getColumnName($field, $metadata, $platform),
-                    format: $format,
-                    associatedData: $associatedData,
-                    rowBound: $rowBound,
-                    key: $encryptionKey,
-                    typed: $typed,
-                ));
+                $tables[$key]->addField($databaseField);
+            }
+        }
+
+        // A row of a single table hierarchy belongs to one of its classes, while encrypt:database writes every row of the
+        // table. Unrelated entities of one table, such as a read model, each map every row, so encrypting them is right.
+        foreach ($mappedBy as $columns) {
+            foreach ($columns as $column => $classes) {
+                if (null !== $direction && isset($classes[0], $classes[1])) {
+                    throw new EncryptException(sprintf('Column "%s" is encrypted by %s but not by %s, which shares its table in one inheritance hierarchy. Map it alike in both before running "encrypt:database %s".', $column, $classes[1], $classes[0], $direction));
+                }
             }
         }
 
@@ -196,17 +207,22 @@ final class EncryptDatabaseCommand extends Command
 
         do {
             // Reading a batch in the transaction that writes it, with its rows locked, keeps a write the application
-            // commits meanwhile from being overwritten with the value read before it.
-            $connection->beginTransaction();
+            // commits meanwhile from being overwritten with the value read before it. A dry run writes nothing, so it
+            // takes neither and keeps the application's writes from waiting on it.
+            if (!$dryRun) {
+                $connection->beginTransaction();
+            }
 
             try {
-                $rows = $this->fetchBatch($connection, $table, $after, $batchSize, true);
+                $rows = $this->fetchBatch($connection, $table, $after, $batchSize, !$dryRun);
                 foreach ($rows as [$identifierValues, $values]) {
                     $changed += (int) $this->updateRow($connection, $table, $identifierValues, $values, $operation, $dryRun);
                 }
-                $connection->commit();
+                if (!$dryRun) {
+                    $connection->commit();
+                }
             } catch (\Throwable $exception) {
-                if ($connection->isTransactionActive()) {
+                if (!$dryRun && $connection->isTransactionActive()) {
                     $connection->rollBack();
                 }
                 throw $exception;
