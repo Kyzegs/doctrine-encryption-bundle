@@ -14,6 +14,7 @@
         "php": ">=8.2",
         "symfony/framework-bundle": "^6.4||^7.4||^8.0",
         "symfony/console": "^6.4||^7.4||^8.0",
+        "doctrine/dbal": "^3.8||^4.0",
         "doctrine/orm": "^2.20||^3.2",
         "doctrine/doctrine-bundle": "^2.12||^3.0",
         "symfony/polyfill-intl-idn": "^1.31",

@@ -5,15 +5,22 @@ declare(strict_types=1);
 namespace Kyzegs\DoctrineEncryptionBundle\Command;
 
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Doctrine\DBAL\Types\Type;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\Persistence\ManagerRegistry;
 use Kyzegs\DoctrineEncryptionBundle\Attribute\Encrypted;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\CiphertextEnvelope;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\DecodedCiphertextEnvelope;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptedJsonCodec;
 use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorInterface;
+use Kyzegs\DoctrineEncryptionBundle\Encryptors\EncryptorRegistry;
+use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListenerInterface;
 use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
+use Kyzegs\DoctrineEncryptionBundle\Mapping\RowIdentifier;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -22,25 +29,31 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 
-#[AsCommand(name: 'encrypt:database', description: 'Encrypts, decrypts, or rotates encrypted database columns')]
+#[AsCommand(name: 'encrypt:database', description: 'Encrypts, decrypts or rotates encrypted database columns, or reports the keys their values use')]
 final class EncryptDatabaseCommand extends Command
 {
+    private const STATUS = 'status';
+
     private readonly EncryptedJsonCodec $encryptedJsonCodec;
+
+    private readonly EncryptorRegistry $encryptorRegistry;
 
     public function __construct(
         private readonly EncryptorInterface $encryptor,
         private readonly ManagerRegistry $registry,
         private readonly EncryptedFieldMetadataProvider $encryptedFieldMetadataProvider,
         ?EncryptedJsonCodec $encryptedJsonCodec = null,
+        ?EncryptorRegistry $encryptorRegistry = null,
     ) {
         $this->encryptedJsonCodec = $encryptedJsonCodec ?? new EncryptedJsonCodec($encryptor);
+        $this->encryptorRegistry = $encryptorRegistry ?? new EncryptorRegistry($encryptor);
         parent::__construct();
     }
 
     protected function configure(): void
     {
         $this
-            ->addArgument('direction', InputArgument::REQUIRED, 'One of: encrypt, decrypt, rotate.')
+            ->addArgument('direction', InputArgument::REQUIRED, 'One of: encrypt, decrypt, rotate, or status, which only counts the values per algorithm and key ID, without decrypting or writing anything.')
             ->addOption('manager', null, InputOption::VALUE_REQUIRED, 'Doctrine ORM manager name.')
             ->addOption('batch-size', null, InputOption::VALUE_REQUIRED, 'Rows per transaction.', '250')
             ->addOption('dry-run', null, InputOption::VALUE_NONE, 'Run every transformation without writing changes.')
@@ -53,8 +66,8 @@ final class EncryptDatabaseCommand extends Command
         $io = new SymfonyStyle($input, $output);
         $operationName = (string) $input->getArgument('direction');
         $operation = DatabaseOperation::tryFrom($operationName);
-        if (null === $operation) {
-            $io->error(sprintf('Invalid direction "%s". Choose encrypt, decrypt, or rotate.', $operationName));
+        if (null === $operation && self::STATUS !== $operationName) {
+            $io->error(sprintf('Invalid direction "%s". Choose encrypt, decrypt, rotate, or status.', $operationName));
 
             return Command::INVALID;
         }
@@ -79,6 +92,12 @@ final class EncryptDatabaseCommand extends Command
             return Command::SUCCESS;
         }
 
+        if (null === $operation) {
+            $this->reportStatus($io, $entityManager->getConnection(), $tables, $batchSize);
+
+            return Command::SUCCESS;
+        }
+
         $dryRun = (bool) $input->getOption('dry-run');
         $io->title(sprintf('%s encrypted database fields%s', ucfirst($operation->value), $dryRun ? ' (dry run)' : ''));
         $io->writeln(sprintf('%d table(s) will be processed.', count($tables)));
@@ -90,13 +109,15 @@ final class EncryptDatabaseCommand extends Command
         }
 
         $processed = 0;
+        $changed = 0;
         foreach ($tables as $table) {
-            $tableProcessed = $this->processTable($entityManager->getConnection(), $table, $operation, $batchSize, $dryRun);
+            [$tableProcessed, $tableChanged] = $this->processTable($entityManager->getConnection(), $table, $operation, $batchSize, $dryRun);
             $processed += $tableProcessed;
-            $io->writeln(sprintf('Processed %s (%d rows).', $table->name, $tableProcessed));
+            $changed += $tableChanged;
+            $io->writeln(sprintf('Processed %s (%d rows, %d %s).', $table->name, $tableProcessed, $tableChanged, $dryRun ? 'to change' : 'changed'));
         }
 
-        $io->success(sprintf('%d row(s) processed%s.', $processed, $dryRun ? '; no changes written' : ''));
+        $io->success(sprintf('%d row(s) processed, %d %s.', $processed, $changed, $dryRun ? 'would change; no changes written' : 'changed'));
 
         return Command::SUCCESS;
     }
@@ -105,14 +126,18 @@ final class EncryptDatabaseCommand extends Command
     private function collectTables(EntityManagerInterface $entityManager): array
     {
         $tables = [];
+        $metadataFactory = $entityManager->getMetadataFactory();
+        // The names the ORM's own queries use: with the schema, and quoted only where the mapping says so.
+        $quoteStrategy = $entityManager->getConfiguration()->getQuoteStrategy();
+        $platform = $entityManager->getConnection()->getDatabasePlatform();
 
         /** @var ClassMetadata<object> $metadata */
-        foreach ($entityManager->getMetadataFactory()->getAllMetadata() as $metadata) {
+        foreach ($metadataFactory->getAllMetadata() as $metadata) {
             if ($metadata->isMappedSuperclass) {
                 continue;
             }
 
-            $encryptedFields = $this->encryptedFieldMetadataProvider->getForClassMetadata($metadata);
+            $encryptedFields = $this->encryptedFieldMetadataProvider->getForClassMetadata($metadata, $metadataFactory);
             if ([] === $encryptedFields) {
                 continue;
             }
@@ -122,7 +147,7 @@ final class EncryptDatabaseCommand extends Command
                 if (!$metadata->hasField($field)) {
                     throw new EncryptException(sprintf('Entity "%s" uses an association identifier, which encrypt:database cannot safely update.', $metadata->getName()));
                 }
-                $identifiers[$field] = $metadata->getColumnName($field);
+                $identifiers[$quoteStrategy->getColumnName($field, $metadata, $platform)] = Type::getType((string) $metadata->getTypeOfField($field));
             }
 
             if ([] === $identifiers) {
@@ -130,20 +155,16 @@ final class EncryptDatabaseCommand extends Command
             }
 
             foreach ($encryptedFields as $field => $encryptedField) {
-                $mapping = $metadata->getFieldMapping($field);
-                $declaringClass = $mapping['inherited'] ?? $mapping['declared'] ?? $metadata->getName();
-                $tableMetadata = $entityManager->getClassMetadata($declaringClass);
-                if ($tableMetadata->isMappedSuperclass) {
-                    $tableMetadata = $metadata;
-                }
-
-                $tableName = $tableMetadata->getTableName();
-                $key = $tableName."\0".implode(',', $identifiers);
-                $tables[$key] ??= new EncryptedDatabaseTable($tableName, $identifiers);
+                $sqlTable = $quoteStrategy->getTableName($this->encryptedFieldMetadataProvider->getTableMetadata($metadata, $field, $metadataFactory), $platform);
+                $key = $sqlTable."\0".implode(',', array_keys($identifiers));
+                $tables[$key] ??= new EncryptedDatabaseTable($this->encryptedFieldMetadataProvider->getTableName($metadata, $field, $metadataFactory), $identifiers, $sqlTable);
                 $tables[$key]->addField(new DatabaseEncryptedField(
-                    field: $field,
                     column: $metadata->getColumnName($field),
+                    sqlColumn: $quoteStrategy->getColumnName($field, $metadata, $platform),
                     format: $encryptedField->getFormat(),
+                    associatedData: static fn (?string $rowId): string => $encryptedField->getAssociatedData($rowId) ?? $field,
+                    rowBound: $encryptedField->isRowBound(),
+                    key: $encryptedField->getKey(),
                 ));
             }
         }
@@ -151,50 +172,24 @@ final class EncryptDatabaseCommand extends Command
         return array_values($tables);
     }
 
-    private function processTable(Connection $connection, EncryptedDatabaseTable $table, DatabaseOperation $operation, int $batchSize, bool $dryRun): int
+    /** @return array{int, int} the rows processed and the rows changed */
+    private function processTable(Connection $connection, EncryptedDatabaseTable $table, DatabaseOperation $operation, int $batchSize, bool $dryRun): array
     {
-        $platform = $connection->getDatabasePlatform();
-        $quotedTable = $platform->quoteIdentifier($table->name);
-        $selections = [];
-        $fieldAliases = [];
-        $identifierAliases = [];
-        $ordering = [];
-
-        foreach ($table->identifiers as $column) {
-            $alias = '__identifier_'.count($identifierAliases);
-            $identifierAliases[$alias] = $column;
-            $selections[] = $platform->quoteIdentifier($column).' AS '.$platform->quoteIdentifier($alias);
-            $ordering[] = $platform->quoteIdentifier($column);
-        }
-        foreach ($table->fields() as $fieldMapping) {
-            $alias = '__encrypted_'.count($fieldAliases);
-            $fieldAliases[$alias] = $fieldMapping;
-            $selections[] = $platform->quoteIdentifier($fieldMapping->column).' AS '.$platform->quoteIdentifier($alias);
-        }
-
-        $baseQuery = sprintf('SELECT %s FROM %s ORDER BY %s', implode(', ', $selections), $quotedTable, implode(', ', $ordering));
-        $offset = 0;
         $processed = 0;
+        $changed = 0;
+        $after = null;
 
         do {
-            $query = $platform->modifyLimitQuery($baseQuery, $batchSize, $offset);
-            $rows = $connection->fetchAllAssociative($query);
-            if ([] === $rows) {
-                break;
-            }
-
-            if (!$dryRun) {
-                $connection->beginTransaction();
-            }
+            // Reading a batch in the transaction that writes it, with its rows locked, keeps a write the application
+            // commits meanwhile from being overwritten with the value read before it.
+            $connection->beginTransaction();
 
             try {
-                foreach ($rows as $row) {
-                    $this->updateRow($connection, $quotedTable, $row, $fieldAliases, $identifierAliases, $operation, $dryRun);
-                    ++$processed;
+                $rows = $this->fetchBatch($connection, $table, $after, $batchSize, true);
+                foreach ($rows as [$identifierValues, $values]) {
+                    $changed += (int) $this->updateRow($connection, $table, $identifierValues, $values, $operation, $dryRun);
                 }
-                if (!$dryRun) {
-                    $connection->commit();
-                }
+                $connection->commit();
             } catch (\Throwable $exception) {
                 if ($connection->isTransactionActive()) {
                     $connection->rollBack();
@@ -202,68 +197,233 @@ final class EncryptDatabaseCommand extends Command
                 throw $exception;
             }
 
-            $offset += count($rows);
+            $processed += count($rows);
+            $after = [] === $rows ? null : $rows[array_key_last($rows)][0];
         } while (count($rows) === $batchSize);
 
-        return $processed;
+        return [$processed, $changed];
     }
 
     /**
-     * @param array<string, mixed>                  $row
-     * @param array<string, DatabaseEncryptedField> $fieldAliases
-     * @param array<string, string>                 $identifierAliases
+     * Reads the rows following the given identifier, which unlike an offset still holds when rows are deleted
+     * between batches.
+     *
+     * @param list<mixed>|null $after the identifier database values of the last row read
+     *
+     * @return list<array{list<mixed>, array<string, mixed>}> per row, its identifier database values and the values
+     *                                                        of its encrypted columns
      */
-    private function updateRow(Connection $connection, string $quotedTable, array $row, array $fieldAliases, array $identifierAliases, DatabaseOperation $operation, bool $dryRun): void
+    private function fetchBatch(Connection $connection, EncryptedDatabaseTable $table, ?array $after, int $batchSize, bool $lock): array
     {
         $platform = $connection->getDatabasePlatform();
-        $assignments = [];
+        $query = $connection->createQueryBuilder()->from($table->sqlName)->setMaxResults($batchSize);
+        $selections = [];
+        $preceding = [];
         $conditions = [];
+
+        foreach (array_keys($table->identifiers) as $index => $column) {
+            $selections[] = $column;
+            $query->addOrderBy($column);
+
+            if (null !== $after) {
+                $parameter = 'after_'.$index;
+                $query->setParameter($parameter, $after[$index], $table->identifiers[$column]->getBindingType());
+                $conditions[] = implode(' AND ', [...$preceding, $column.' > :'.$parameter]);
+                $preceding[] = $column.' = :'.$parameter;
+            }
+        }
+        foreach ($table->fields() as $field) {
+            $selections[] = $field->sqlColumn;
+        }
+
+        $query->select(...$selections);
+        if ([] !== $conditions) {
+            $query->where('('.implode(') OR (', $conditions).')');
+        }
+        // SQLite has no row locks. A transaction that has read keeps others from committing a write until it ends,
+        // or in WAL mode fails its own write when another one committed meanwhile.
+        if ($lock && !$platform instanceof SQLitePlatform) {
+            $query->forUpdate();
+        }
+
+        $rows = [];
+        foreach ($query->executeQuery()->fetchAllNumeric() as $row) {
+            $identifierValues = [];
+            foreach (array_values($table->identifiers) as $index => $type) {
+                $identifierValues[] = RowIdentifier::databaseValue($type, $type->convertToPHPValue($row[$index], $platform), $platform);
+            }
+            $rows[] = [$identifierValues, array_combine(array_keys($table->fields()), array_slice($row, count($identifierValues)))];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * @param list<mixed>          $identifierValues
+     * @param array<string, mixed> $values
+     *
+     * @return bool whether a value changed
+     */
+    private function updateRow(Connection $connection, EncryptedDatabaseTable $table, array $identifierValues, array $values, DatabaseOperation $operation, bool $dryRun): bool
+    {
+        $rowId = null;
+        $assignments = [];
         $parameters = [];
+        $types = [];
 
-        foreach ($fieldAliases as $alias => $mapping) {
-            $value = $row[$alias];
-            $newValue = Encrypted::FORMAT_JSON === $mapping->format
-                ? $this->transformJsonValue($value, $mapping->field, $operation)
-                : match ($operation) {
-                    DatabaseOperation::ENCRYPT => is_string($value) && CiphertextEnvelope::looksLikeCiphertext($value) ? $value : $this->encryptor->encrypt($value, $mapping->field),
-                    DatabaseOperation::DECRYPT => $this->encryptor->decrypt($value, $mapping->field),
-                    DatabaseOperation::ROTATE => $this->encryptor->encrypt($this->encryptor->decrypt($value, $mapping->field), $mapping->field),
-                };
-            $parameter = 'field_'.count($parameters);
-            $assignments[] = $platform->quoteIdentifier($mapping->column).' = :'.$parameter;
-            $parameters[$parameter] = $newValue;
+        foreach ($table->fields() as $column => $field) {
+            if ($field->rowBound) {
+                $rowId ??= RowIdentifier::encode($identifierValues);
+            }
+
+            $value = $values[$column];
+            $newValue = $this->transformValue($value, $field, ($field->associatedData)($rowId), $operation);
+            if ($newValue !== $value) {
+                $assignments[] = $field->sqlColumn.' = ?';
+                $parameters[] = $newValue;
+                $types[] = ParameterType::STRING;
+            }
         }
 
-        if ($dryRun) {
-            return;
+        if ([] === $assignments || $dryRun) {
+            return [] !== $assignments;
         }
 
-        foreach ($identifierAliases as $alias => $column) {
-            $parameter = 'identifier_'.count($parameters);
-            $conditions[] = $platform->quoteIdentifier($column).' = :'.$parameter;
-            $parameters[$parameter] = $row[$alias];
+        $conditions = [];
+        foreach (array_combine(array_keys($table->identifiers), $identifierValues) as $column => $identifierValue) {
+            $conditions[] = $column.' = ?';
+            $parameters[] = $identifierValue;
+            $types[] = $table->identifiers[$column]->getBindingType();
         }
 
         $connection->executeStatement(
-            sprintf('UPDATE %s SET %s WHERE %s', $quotedTable, implode(', ', $assignments), implode(' AND ', $conditions)),
+            sprintf('UPDATE %s SET %s WHERE %s', $table->sqlName, implode(', ', $assignments), implode(' AND ', $conditions)),
             $parameters,
+            $types,
         );
+
+        return true;
     }
 
-    private function transformJsonValue(mixed $value, string $field, DatabaseOperation $operation): ?string
+    private function transformValue(mixed $value, DatabaseEncryptedField $field, string $associatedData, DatabaseOperation $operation): mixed
     {
         if (null === $value) {
             return null;
         }
 
-        $context = sprintf('database field "%s"', $field);
-        $decoded = $this->encryptedJsonCodec->decodeJson($value, $context);
-        $transformed = match ($operation) {
-            DatabaseOperation::ENCRYPT => $this->encryptedJsonCodec->isEncryptedWrapper($decoded) ? $decoded : $this->encryptedJsonCodec->encrypt($decoded, $field, $context),
-            DatabaseOperation::DECRYPT => $this->encryptedJsonCodec->decrypt($decoded, $field, $context),
-            DatabaseOperation::ROTATE => $this->encryptedJsonCodec->encrypt($this->encryptedJsonCodec->decrypt($decoded, $field, $context), $field, $context),
-        };
+        $encryptor = null === $field->key ? $this->encryptor : $this->encryptorRegistry->get($field->key);
+        if (Encrypted::FORMAT_JSON === $field->format) {
+            return $this->transformJsonValue($value, $encryptor, $associatedData, $operation);
+        }
 
-        return $this->encryptedJsonCodec->encodeJson($transformed, $context);
+        if (DatabaseOperation::ROTATE === $operation) {
+            // Decrypting a current value as well proves every value readable before a retired key is removed.
+            $plaintext = $encryptor->decrypt($value, $associatedData);
+
+            return $this->isCurrent($encryptor, $value, $associatedData) ? $value : $encryptor->encrypt($plaintext, $associatedData);
+        }
+
+        return match ($operation) {
+            DatabaseOperation::ENCRYPT => CiphertextEnvelope::looksLikeCiphertext($value) ? $value : $encryptor->encrypt($value, $associatedData),
+            // A plaintext value has nothing to decrypt, and strict mode would refuse it.
+            DatabaseOperation::DECRYPT => str_ends_with($value, DoctrineEncryptListenerInterface::ENCRYPTED_SUFFIX) ? $encryptor->decrypt($value, $associatedData) : $value,
+        };
+    }
+
+    private function transformJsonValue(mixed $value, EncryptorInterface $encryptor, string $associatedData, DatabaseOperation $operation): mixed
+    {
+        $codec = $encryptor === $this->encryptor ? $this->encryptedJsonCodec : $this->encryptedJsonCodec->withEncryptor($encryptor);
+        $context = sprintf('database field "%s"', $associatedData);
+        $decoded = $codec->decodeJson($value, $context);
+        $isEncrypted = $codec->isEncryptedWrapper($decoded);
+
+        if (DatabaseOperation::ROTATE === $operation) {
+            $plaintext = $codec->decrypt($decoded, $associatedData, $context);
+
+            return $isEncrypted && $this->isCurrent($encryptor, $decoded[EncryptedJsonCodec::WRAPPER_KEY]['ciphertext'], $associatedData)
+                ? $value
+                : $codec->encodeJson($codec->encrypt($plaintext, $associatedData, $context), $context);
+        }
+
+        return match ($operation) {
+            DatabaseOperation::ENCRYPT => $isEncrypted ? $value : $codec->encodeJson($codec->encrypt($decoded, $associatedData, $context), $context),
+            DatabaseOperation::DECRYPT => $isEncrypted ? $codec->encodeJson($codec->decrypt($decoded, $associatedData, $context), $context) : $value,
+        };
+    }
+
+    /** Rotation rewrites only what the encryptor would write differently, so an interrupted run resumes where it stopped. */
+    private function isCurrent(EncryptorInterface $encryptor, string $ciphertext, string $associatedData): bool
+    {
+        return method_exists($encryptor, 'isCurrent') && $encryptor->isCurrent($ciphertext, $associatedData);
+    }
+
+    /** @param list<EncryptedDatabaseTable> $tables */
+    private function reportStatus(SymfonyStyle $io, Connection $connection, array $tables, int $batchSize): void
+    {
+        $counts = [];
+
+        foreach ($tables as $table) {
+            $after = null;
+
+            do {
+                $rows = $this->fetchBatch($connection, $table, $after, $batchSize, false);
+                foreach ($table->fields() as $sqlColumn => $field) {
+                    $counts[$table->name][$field->column] ??= [];
+                    foreach ($rows as [, $values]) {
+                        if (null !== $values[$sqlColumn]) {
+                            $kind = implode("\0", $this->describeValue($values[$sqlColumn], $field->format));
+                            $counts[$table->name][$field->column][$kind] = ($counts[$table->name][$field->column][$kind] ?? 0) + 1;
+                        }
+                    }
+                }
+                $after = [] === $rows ? null : $rows[array_key_last($rows)][0];
+            } while (count($rows) === $batchSize);
+        }
+
+        $report = [];
+        foreach ($counts as $tableName => $columns) {
+            foreach ($columns as $column => $kinds) {
+                if ([] === $kinds) {
+                    $report[] = [$tableName, $column, '-', '-', 0];
+                }
+                foreach ($kinds as $kind => $count) {
+                    $report[] = [$tableName, $column, ...explode("\0", $kind), $count];
+                }
+            }
+        }
+
+        $io->title('Encrypted database fields');
+        $io->table(['Table', 'Column', 'Algorithm', 'Key ID', 'Values'], $report);
+    }
+
+    /** @return array{string, string} the algorithm and key ID of a stored value, read from its envelope */
+    private function describeValue(mixed $value, string $format): array
+    {
+        try {
+            if (Encrypted::FORMAT_JSON === $format) {
+                $decoded = $this->encryptedJsonCodec->decodeJson($value, 'status');
+                if (!$this->encryptedJsonCodec->isEncryptedWrapper($decoded)) {
+                    return is_array($decoded) ? ['plaintext', '-'] : ['malformed', '-'];
+                }
+                $value = $decoded[EncryptedJsonCodec::WRAPPER_KEY]['ciphertext'];
+            }
+
+            if (!is_string($value)) {
+                return ['malformed', '-'];
+            }
+
+            if (!str_ends_with($value, DoctrineEncryptListenerInterface::ENCRYPTED_SUFFIX)) {
+                return ['plaintext', '-'];
+            }
+
+            $envelope = CiphertextEnvelope::decodeValue($value);
+            if ($envelope instanceof DecodedCiphertextEnvelope) {
+                return [$envelope->algorithm, $envelope->keyId];
+            }
+
+            return CiphertextEnvelope::looksLikeCiphertext($value) ? ['legacy', '-'] : ['malformed', '-'];
+        } catch (EncryptException) {
+            return ['malformed', '-'];
+        }
     }
 }

@@ -65,7 +65,7 @@ return static function (ContainerConfigurator $container): void {
         ->args([param('doctrine_encryption.annotation_classes')]);
 
     $services->set(EncryptDatabaseCommand::class)
-        ->args([service(EncryptorInterface::class), service('doctrine'), service(EncryptedFieldMetadataProvider::class), service(EncryptedJsonCodec::class)])
+        ->args([service(EncryptorInterface::class), service('doctrine'), service(EncryptedFieldMetadataProvider::class), service(EncryptedJsonCodec::class), service(EncryptorRegistry::class)])
         ->tag('console.command');
 
     $services->set(BlindIndexDatabaseCommand::class)

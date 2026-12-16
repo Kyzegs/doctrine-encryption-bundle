@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Kyzegs\DoctrineEncryptionBundle\Tests\Integration;
 
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use Doctrine\Persistence\ManagerRegistry;
@@ -17,10 +18,8 @@ use Kyzegs\DoctrineEncryptionBundle\Key\StaticKeyProvider;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedContact;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedRecord;
-use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\IndexedEmployee;
-use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\IndexedPerson;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\InheritedContact;
-use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\SimpleSecret;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\UniqueAccount;
 use Kyzegs\DoctrineEncryptionBundle\Twig\EncryptExtension;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\Console\Command\Command;
@@ -40,14 +39,8 @@ final class DoctrineEncryptionTest extends KernelTestCase
         $entityManager = $registry->getManager();
         self::assertInstanceOf(EntityManagerInterface::class, $entityManager);
         $this->entityManager = $entityManager;
-        (new SchemaTool($entityManager))->createSchema([
-            $entityManager->getClassMetadata(EncryptedRecord::class),
-            $entityManager->getClassMetadata(InheritedContact::class),
-            // encrypt:database walks every mapped entity, so every table has to exist.
-            $entityManager->getClassMetadata(SimpleSecret::class),
-            $entityManager->getClassMetadata(IndexedPerson::class),
-            $entityManager->getClassMetadata(IndexedEmployee::class),
-        ]);
+        // encrypt:database walks every mapped entity, so every table has to exist.
+        (new SchemaTool($entityManager))->createSchema($entityManager->getMetadataFactory()->getAllMetadata());
     }
 
     protected function tearDown(): void
@@ -402,14 +395,71 @@ final class DoctrineEncryptionTest extends KernelTestCase
         self::assertArrayHasKey('__doctrine_encrypted', json_decode($encrypted, true, 512, \JSON_THROW_ON_ERROR));
 
         self::assertSame(Command::SUCCESS, $tester->execute(['direction' => 'rotate', '--force' => true]));
-        $rotated = $this->entityManager->getConnection()->fetchOne('SELECT metadata FROM encrypted_record');
-        self::assertIsString($rotated);
-        self::assertNotSame($encrypted, $rotated);
+        // Already written under the current key, so rotation reads it and leaves it alone.
+        self::assertSame($encrypted, $this->entityManager->getConnection()->fetchOne('SELECT metadata FROM encrypted_record'));
 
         self::assertSame(Command::SUCCESS, $tester->execute(['direction' => 'decrypt', '--force' => true]));
         $decrypted = $this->entityManager->getConnection()->fetchOne('SELECT metadata FROM encrypted_record');
         self::assertIsString($decrypted);
         self::assertSame(['rotate' => ['me']], json_decode($decrypted, true, 512, \JSON_THROW_ON_ERROR));
+    }
+
+    public function testFlushRetriedAfterAFailureEncryptsThePlaintextOnce(): void
+    {
+        $this->entityManager->persist(new UniqueAccount('taken', 'First Secret'));
+        $this->entityManager->flush();
+        $this->entityManager->clear();
+
+        $account = new UniqueAccount('taken', 'Retry Secret', ['retry' => true]);
+        $this->entityManager->persist($account);
+
+        try {
+            $this->entityManager->flush();
+            self::fail('The username is taken.');
+        } catch (UniqueConstraintViolationException) {
+        }
+
+        // The failed flush left ciphertext in the entity. A field the application sets again keeps its new value.
+        self::assertStringEndsWith('<ENC>', $account->secret);
+        $account->username = 'free';
+        $registry = self::getContainer()->get('doctrine');
+        self::assertInstanceOf(ManagerRegistry::class, $registry);
+        $entityManager = $registry->resetManager();
+        self::assertInstanceOf(EntityManagerInterface::class, $entityManager);
+        $entityManager->persist($account);
+        $entityManager->flush();
+
+        self::assertSame('Retry Secret', $account->secret);
+        self::assertSame(['retry' => true], $account->data);
+        $helper = self::getContainer()->get(BlindIndexQueryHelper::class);
+        self::assertInstanceOf(BlindIndexQueryHelper::class, $helper);
+        self::assertSame($helper->hash(UniqueAccount::class, 'secretLookup', 'Retry Secret'), $account->secretLookup);
+
+        $entityManager->clear();
+        $loaded = $entityManager->find(UniqueAccount::class, $account->id);
+        self::assertInstanceOf(UniqueAccount::class, $loaded);
+        self::assertSame('Retry Secret', $loaded->secret);
+        self::assertSame(['retry' => true], $loaded->data);
+        self::assertSame($account->secretLookup, $loaded->secretLookup);
+
+        $account = new UniqueAccount('taken', 'Stale Secret');
+        $entityManager->persist($account);
+
+        try {
+            $entityManager->flush();
+            self::fail('The username is taken.');
+        } catch (UniqueConstraintViolationException) {
+        }
+
+        $account->username = 'other';
+        $account->secret = 'Changed Secret';
+        $entityManager = $registry->resetManager();
+        self::assertInstanceOf(EntityManagerInterface::class, $entityManager);
+        $entityManager->persist($account);
+        $entityManager->flush();
+        $entityManager->clear();
+
+        self::assertSame('Changed Secret', $entityManager->find(UniqueAccount::class, $account->id)?->secret);
     }
 
     public function testOptionalTwigExtensionIsRegistered(): void
