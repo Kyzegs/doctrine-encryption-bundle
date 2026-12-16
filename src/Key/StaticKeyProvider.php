@@ -19,13 +19,13 @@ final class StaticKeyProvider implements KeyProviderInterface
         private readonly string $currentKeyId = 'default',
         #[\SensitiveParameter] array $decryptionKeys = [],
     ) {
-        $this->assertKeyId($currentKeyId);
+        self::assertKeyId($currentKeyId);
 
         $keys = $decryptionKeys;
         $keys[$currentKeyId] = $currentKey;
 
         foreach ($keys as $keyId => $key) {
-            $this->assertKeyId((string) $keyId);
+            self::assertKeyId((string) $keyId);
             $this->keys[(string) $keyId] = $this->decodeKey($key, (string) $keyId);
         }
     }
@@ -49,7 +49,8 @@ final class StaticKeyProvider implements KeyProviderInterface
         return $this->keys[$keyId];
     }
 
-    private function assertKeyId(string $keyId): void
+    /** @internal Shared with KmsKeyProvider, so both accept the same key IDs. */
+    public static function assertKeyId(string $keyId): void
     {
         if (1 !== preg_match('/^[A-Za-z0-9._-]{1,64}$/', $keyId)) {
             throw new EncryptException('Encryption key IDs must contain only letters, numbers, dot, underscore, or hyphen.');

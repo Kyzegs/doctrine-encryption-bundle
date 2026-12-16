@@ -9,6 +9,7 @@ use Kyzegs\DoctrineEncryptionBundle\DoctrineEncryptionBundle;
 use Symfony\Bundle\FrameworkBundle\FrameworkBundle;
 use Symfony\Bundle\TwigBundle\TwigBundle;
 use Symfony\Component\Config\Loader\LoaderInterface;
+use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\HttpKernel\Kernel;
 
 final class IntegrationKernel extends Kernel
@@ -21,6 +22,10 @@ final class IntegrationKernel extends Kernel
         private readonly ?string $blindIndexKey = self::BLIND_INDEX_KEY,
         /** @var list<string> */
         private readonly array $retiredBlindIndexKeys = [],
+        /** @var array<string, mixed> Replaces the doctrine_encryption options it names */
+        private readonly array $encryptionConfig = [],
+        /** @var (\Closure(ContainerBuilder): void)|null Registers services the configuration refers to */
+        private readonly ?\Closure $registerServices = null,
     ) {
         parent::__construct($environment, $debug);
     }
@@ -34,8 +39,10 @@ final class IntegrationKernel extends Kernel
     {
         $blindIndexKey = $this->blindIndexKey;
         $retiredBlindIndexKeys = $this->retiredBlindIndexKeys;
+        $encryptionConfig = $this->encryptionConfig;
+        $registerServices = $this->registerServices;
 
-        $loader->load(static function ($container) use ($blindIndexKey, $retiredBlindIndexKeys): void {
+        $loader->load(static function (ContainerBuilder $container) use ($blindIndexKey, $retiredBlindIndexKeys, $encryptionConfig, $registerServices): void {
             $container->loadFromExtension('framework', [
                 'secret' => 'test',
                 'test' => true,
@@ -54,12 +61,16 @@ final class IntegrationKernel extends Kernel
                     ],
                 ],
             ]);
-            $container->loadFromExtension('doctrine_encryption', array_filter([
+            $container->loadFromExtension('doctrine_encryption', array_filter($encryptionConfig + [
                 'encrypt_key' => 'YBmNcBGfrZoayB+V254wdYa/abvxSUWJsjCtlMc1tRI=',
                 'blind_index_key' => $blindIndexKey,
                 'retired_blind_index_keys' => $retiredBlindIndexKeys,
                 'key_id' => 'integration',
             ], static fn (mixed $value): bool => null !== $value));
+
+            if ($registerServices instanceof \Closure) {
+                $registerServices($container);
+            }
         });
     }
 
@@ -72,7 +83,7 @@ final class IntegrationKernel extends Kernel
         );
         $fingerprint = implode('', array_map(static fn (string $file): string => (string) md5_file($file), $sources));
 
-        return sys_get_temp_dir().'/kyzegs-doctrine-encryption-bundle/cache-'.md5($fingerprint.($this->blindIndexKey ?? 'no-blind-index-key').implode(',', $this->retiredBlindIndexKeys));
+        return sys_get_temp_dir().'/kyzegs-doctrine-encryption-bundle/cache-'.md5($fingerprint.($this->blindIndexKey ?? 'no-blind-index-key').implode(',', $this->retiredBlindIndexKeys).serialize($this->encryptionConfig));
     }
 
     public function getLogDir(): string

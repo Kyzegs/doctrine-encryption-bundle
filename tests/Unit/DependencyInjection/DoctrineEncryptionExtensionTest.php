@@ -93,6 +93,18 @@ final class DoctrineEncryptionExtensionTest extends TestCase
         self::assertStringStartsWith('SSEB1:gcm-hkdf:2026:', (string) $encryptor->encrypt('secret', 'notes'));
     }
 
+    public function testIntegerKeyIdsWork(): void
+    {
+        $registry = $this->service(EncryptorRegistry::class, [
+            'key_id' => 2026,
+            'decryption_keys' => [2025 => self::MEDICAL_KEY],
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 2027]],
+        ]);
+
+        self::assertStringStartsWith('SSEB1:gcm:2026:', (string) $registry->get()->encrypt('secret', 'notes'));
+        self::assertStringStartsWith('SSEB1:gcm:2027:', (string) $registry->get('medical')->encrypt('secret', 'notes'));
+    }
+
     /**
      * @template T of object
      *

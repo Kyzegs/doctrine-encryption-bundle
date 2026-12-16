@@ -87,6 +87,25 @@ class HmacBlindIndexHasherTest extends TestCase
         $this->assertSame(hash_hmac('sha256', 'value', 'current'), $hasher->hash('value'));
     }
 
+    public function testClosureKeysAreResolvedOnlyWhenAHashNeedsThem(): void
+    {
+        $calls = [];
+        $key = static function (string $key) use (&$calls): \Closure {
+            return static function () use ($key, &$calls): string {
+                $calls[] = $key;
+
+                return $key;
+            };
+        };
+        $hasher = new HmacBlindIndexHasher($key("\x00binary"), [$key('old')]);
+
+        $this->assertNull($hasher->hash(null));
+        $this->assertSame([], $calls);
+        $this->assertSame(hash_hmac('sha256', 'value', "\x00binary"), $hasher->hash('value'));
+        $this->assertSame(["\x00binary"], $calls);
+        $this->assertSame([hash_hmac('sha256', 'value', "\x00binary"), hash_hmac('sha256', 'value', 'old')], $hasher->hashes('value'));
+    }
+
     public function testEmailNormalizerFoldsOnlyTheDomain(): void
     {
         $hasher = new HmacBlindIndexHasher('secret');

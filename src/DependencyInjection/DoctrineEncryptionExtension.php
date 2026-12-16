@@ -9,12 +9,15 @@ use Kyzegs\DoctrineEncryptionBundle\Event\EncryptEvents;
 use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListener;
 use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListenerInterface;
 use Kyzegs\DoctrineEncryptionBundle\EventListener\EncryptEventListener;
+use Kyzegs\DoctrineEncryptionBundle\Hashers\BlindIndexHasherInterface;
 use Kyzegs\DoctrineEncryptionBundle\Key\KeyProviderInterface;
+use Kyzegs\DoctrineEncryptionBundle\Key\KmsKeyProvider;
 use Symfony\Component\Config\FileLocator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\DependencyInjection\Extension\Extension;
 use Symfony\Component\DependencyInjection\Loader\PhpFileLoader;
+use Symfony\Component\DependencyInjection\Reference;
 
 /**
  * This is the class that loads and manages your bundle configuration.
@@ -60,6 +63,24 @@ final class DoctrineEncryptionExtension extends Extension
         $container->setParameter('doctrine_encryption.encryptor_class', $config['encryptor_class']);
         $container->setParameter('doctrine_encryption.annotation_classes', $config['annotation_classes']);
         $container->setParameter('doctrine_encryption.is_disabled', $config['is_disabled']);
+
+        if (isset($config['kms'])) {
+            $container->register(KeyProviderInterface::class, KmsKeyProvider::class)->setArguments([
+                new Reference($config['kms']['client']),
+                $config['kms']['key_id'],
+                '%doctrine_encryption.encrypt_key%',
+                '%doctrine_encryption.key_id%',
+                '%doctrine_encryption.decryption_keys%',
+            ]);
+
+            // Blind index keys are no encryption keys, so they are unwrapped through closures the hasher calls on first use.
+            $lazyKey = static fn (string $wrappedKey): Definition => (new Definition(\Closure::class, [$wrappedKey]))
+                ->setFactory([new Reference(KeyProviderInterface::class), 'lazyKey']);
+            $container->getDefinition(BlindIndexHasherInterface::class)->setArguments([
+                empty($config['blind_index_key']) ? null : $lazyKey($config['blind_index_key']),
+                array_map($lazyKey, $config['retired_blind_index_keys']),
+            ]);
+        }
 
         if (null !== $config['key_provider_service']) {
             $container->removeDefinition(KeyProviderInterface::class);

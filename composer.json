@@ -30,6 +30,7 @@
         "symfony/twig-bundle": "^6.4||^7.4||^8.0"
     },
     "suggest": {
+        "symfony/key-management": "Required only for the \"kms\" option, which unwraps the configured keys through AWS KMS, Azure Key Vault, Google Cloud KMS, Vault Transit and others (PHP 8.4+).",
         "symfony/twig-bundle": "Required only when the optional decrypt Twig filter is enabled."
     },
     "autoload": {

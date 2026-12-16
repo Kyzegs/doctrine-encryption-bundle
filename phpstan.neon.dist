@@ -1,3 +1,6 @@
+includes:
+    - phpstan-key-management.php
+
 parameters:
     level: 8
     paths:

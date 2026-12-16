@@ -9,6 +9,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\Config\Definition\Processor;
+use Symfony\Component\KeyManagement\DataKeyGeneratorInterface;
 
 final class ConfigurationTest extends TestCase
 {
@@ -130,6 +131,78 @@ final class ConfigurationTest extends TestCase
             'blind_index_key' => 'current',
             'retired_blind_index_keys' => ['current'],
         ]);
+    }
+
+    public function testRetiredBlindIndexKeyReusingANamedKeyIsRejected(): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('A retired blind index key must differ');
+
+        $this->process([
+            'encrypt_key' => self::ENCRYPT_KEY,
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 'medical-2026']],
+            'blind_index_key' => 'current',
+            'retired_blind_index_keys' => [self::MEDICAL_KEY],
+        ]);
+    }
+
+    public function testIntegerKeyIdsBecomeStrings(): void
+    {
+        // YAML reads "key_id: 2026" as an integer.
+        $config = $this->process([
+            'encrypt_key' => self::ENCRYPT_KEY,
+            'key_id' => 2026,
+            'decryption_keys' => [2025 => self::OTHER_KEY],
+            'keys' => ['medical' => ['encrypt_key' => self::MEDICAL_KEY, 'key_id' => 2027]],
+        ]);
+
+        self::assertSame('2026', $config['key_id']);
+        self::assertSame('2027', $config['keys']['medical']['key_id']);
+        self::assertSame([2025 => self::OTHER_KEY], $config['decryption_keys']);
+    }
+
+    public function testKmsIsAccepted(): void
+    {
+        if (!interface_exists(DataKeyGeneratorInterface::class)) {
+            self::markTestSkipped('Requires symfony/key-management.');
+        }
+
+        $config = $this->process(['encrypt_key' => 'd3JhcHBlZA==', 'kms' => ['client' => 'key_management.aws', 'key_id' => 'alias/app-key']]);
+
+        self::assertSame(['client' => 'key_management.aws', 'key_id' => 'alias/app-key'], $config['kms']);
+        self::assertArrayNotHasKey('kms', $this->process(['encrypt_key' => self::ENCRYPT_KEY]));
+    }
+
+    public function testKmsWithoutThePackageIsRejected(): void
+    {
+        if (interface_exists(DataKeyGeneratorInterface::class)) {
+            self::markTestSkipped('Requires symfony/key-management to be absent.');
+        }
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('composer require symfony/key-management');
+        $this->process(['encrypt_key' => 'd3JhcHBlZA==', 'kms' => ['client' => 'key_management.aws', 'key_id' => 'alias/app-key']]);
+    }
+
+    /** @param array<string, mixed> $config */
+    #[DataProvider('invalidKmsConfigs')]
+    public function testInvalidKmsConfigIsRejected(array $config, string $message): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage($message);
+
+        $this->process($config + ['encrypt_key' => 'd3JhcHBlZA==']);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> */
+    public static function invalidKmsConfigs(): iterable
+    {
+        yield 'no client' => [['kms' => ['key_id' => 'alias/app-key']], '"client" under "doctrine_encryption.kms" must be configured'];
+        yield 'no master key' => [['kms' => ['client' => 'key_management.aws']], '"key_id" under "doctrine_encryption.kms" must be configured'];
+        yield 'with a key provider service' => [[
+            'kms' => ['client' => 'key_management.aws', 'key_id' => 'alias/app-key'],
+            'key_provider_service' => 'app.key_provider',
+        ], interface_exists(DataKeyGeneratorInterface::class) ? 'Configure either "kms" or "key_provider_service", not both.' : 'composer require symfony/key-management'];
     }
 
     /**

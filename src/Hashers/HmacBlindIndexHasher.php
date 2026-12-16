@@ -11,10 +11,13 @@ use Kyzegs\DoctrineEncryptionBundle\Exception\EncryptException;
 final readonly class HmacBlindIndexHasher implements BlindIndexHasherInterface
 {
     /**
-     * @param list<string> $retiredKeys Keys earlier hashes were written under; only lookups use them
+     * A closure stands in for a key that is unwrapped on first use, such as KmsKeyProvider::lazyKey().
+     *
+     * @param string|(\Closure(): string)|null  $key
+     * @param list<string|(\Closure(): string)> $retiredKeys Keys earlier hashes were written under; only lookups use them
      */
     public function __construct(
-        #[\SensitiveParameter] private ?string $key = null,
+        #[\SensitiveParameter] private string|\Closure|null $key = null,
         #[\SensitiveParameter] private array $retiredKeys = [],
     ) {
     }
@@ -53,10 +56,14 @@ final readonly class HmacBlindIndexHasher implements BlindIndexHasherInterface
         return $hashes;
     }
 
-    private function hmac(#[\SensitiveParameter] string $value, #[\SensitiveParameter] string $key, ?string $name): string
+    private function hmac(#[\SensitiveParameter] string $value, #[\SensitiveParameter] string|\Closure $key, ?string $name): string
     {
         if ('' === $name) {
             throw new EncryptException('A blind index name cannot be empty.');
+        }
+
+        if ($key instanceof \Closure) {
+            $key = $key();
         }
 
         if (null !== $name) {

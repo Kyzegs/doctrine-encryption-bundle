@@ -13,6 +13,7 @@ use Kyzegs\DoctrineEncryptionBundle\EventListener\DoctrineEncryptListenerInterfa
 use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
 use Symfony\Component\Config\Definition\Builder\TreeBuilder;
 use Symfony\Component\Config\Definition\ConfigurationInterface;
+use Symfony\Component\KeyManagement\DataKeyGeneratorInterface;
 
 /**
  * This is the class that validates and merges configuration from your app/config files.
@@ -32,11 +33,25 @@ final class Configuration implements ConfigurationInterface
 
     public static function configure(ArrayNodeDefinition $rootNode): void
     {
+        // YAML reads "key_id: 2026" as an integer, which the key provider's string key IDs would refuse.
+        $stringKeyId = static fn (mixed $keyId): mixed => is_int($keyId) ? (string) $keyId : $keyId;
+
         $rootNode
             ->children()
                 ->scalarNode('encrypt_key')->defaultNull()->end()
                 ->scalarNode('key_provider_service')->defaultNull()->end()
-                ->scalarNode('key_id')->defaultValue('default')->cannotBeEmpty()->end()
+                ->arrayNode('kms')
+                    ->info('Unwrap encrypt_key, decryption_keys, keys.*.encrypt_key, blind_index_key and retired_blind_index_keys through symfony/key-management, each once per process on first use. Each value is the base64 "wrapped" output of "key-management:generate-data-key". To move a key already in use, wrap its current value instead (for example with DataKeyGeneratorInterface::wrapDataKey()): the 32 base64-decoded bytes of an encryption key, but the exact bytes of the configured blind_index_key string, so existing ciphertext and blind index hashes stay valid.')
+                    ->children()
+                        ->scalarNode('client')->isRequired()->cannotBeEmpty()->info('ID of a DataKeyGeneratorInterface service, such as "key_management.aws" for the key_management client named "aws".')->end()
+                        ->scalarNode('key_id')->isRequired()->cannotBeEmpty()->info('The KMS master key that wrapped the configured keys, such as "alias/app-key".')->end()
+                    ->end()
+                    ->validate()
+                        ->ifTrue(static fn (): bool => !interface_exists(DataKeyGeneratorInterface::class))
+                        ->thenInvalid('The "kms" option requires the "symfony/key-management" package. Try running "composer require symfony/key-management".')
+                    ->end()
+                ->end()
+                ->scalarNode('key_id')->defaultValue('default')->cannotBeEmpty()->beforeNormalization()->always($stringKeyId)->end()->end()
                 ->arrayNode('decryption_keys')
                     ->useAttributeAsKey('id')
                     ->scalarPrototype()->cannotBeEmpty()->end()
@@ -48,7 +63,7 @@ final class Configuration implements ConfigurationInterface
                     ->arrayPrototype()
                         ->children()
                             ->scalarNode('encrypt_key')->defaultNull()->info('Required unless "key_provider_service" resolves the key ID.')->end()
-                            ->scalarNode('key_id')->isRequired()->cannotBeEmpty()->end()
+                            ->scalarNode('key_id')->isRequired()->cannotBeEmpty()->beforeNormalization()->always($stringKeyId)->end()->end()
                         ->end()
                     ->end()
                 ->end()
@@ -119,6 +134,10 @@ final class Configuration implements ConfigurationInterface
                 ->thenInvalid('Configure either "encrypt_key" or "key_provider_service".')
             ->end()
             ->validate()
+                ->ifTrue(static fn (array $config): bool => isset($config['kms'], $config['key_provider_service']))
+                ->thenInvalid('Configure either "kms" or "key_provider_service", not both.')
+            ->end()
+            ->validate()
                 ->ifTrue(static fn (array $config): bool => !empty($config['blind_index_key']) && in_array($config['blind_index_key'], [$config['encrypt_key'], ...array_column($config['keys'], 'encrypt_key')], true))
                 ->thenInvalid('The "blind_index_key" must differ from "encrypt_key" and every named key. Reusing one key for AES and HMAC is unsafe.')
             ->end()
@@ -139,8 +158,8 @@ final class Configuration implements ConfigurationInterface
                 })
             ->end()
             ->validate()
-                ->ifTrue(static fn (array $config): bool => [] !== array_intersect($config['retired_blind_index_keys'], array_filter([$config['encrypt_key'], $config['blind_index_key']])))
-                ->thenInvalid('A retired blind index key must differ from "encrypt_key" and from the current "blind_index_key".')
+                ->ifTrue(static fn (array $config): bool => [] !== array_intersect($config['retired_blind_index_keys'], array_filter([$config['encrypt_key'], $config['blind_index_key'], ...array_column($config['keys'], 'encrypt_key')])))
+                ->thenInvalid('A retired blind index key must differ from "encrypt_key", every named key and the current "blind_index_key".')
             ->end()
         ;
     }
