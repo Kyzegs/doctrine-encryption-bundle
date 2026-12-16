@@ -53,7 +53,7 @@ return static function (ContainerConfigurator $container): void {
         ->args([service(EncryptorInterface::class), param('doctrine_encryption.keys')]);
 
     $services->set(BlindIndexHasherInterface::class, HmacBlindIndexHasher::class)
-        ->args([param('doctrine_encryption.blind_index_key')]);
+        ->args([param('doctrine_encryption.blind_index_key'), param('doctrine_encryption.retired_blind_index_keys')]);
 
     $services->set(BlindIndexMetadataProvider::class);
     $services->set(BlindIndexUpdater::class)->args([service(BlindIndexHasherInterface::class)]);

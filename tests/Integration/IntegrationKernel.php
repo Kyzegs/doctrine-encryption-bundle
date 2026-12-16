@@ -19,6 +19,8 @@ final class IntegrationKernel extends Kernel
         string $environment,
         bool $debug,
         private readonly ?string $blindIndexKey = self::BLIND_INDEX_KEY,
+        /** @var list<string> */
+        private readonly array $retiredBlindIndexKeys = [],
     ) {
         parent::__construct($environment, $debug);
     }
@@ -31,8 +33,9 @@ final class IntegrationKernel extends Kernel
     public function registerContainerConfiguration(LoaderInterface $loader): void
     {
         $blindIndexKey = $this->blindIndexKey;
+        $retiredBlindIndexKeys = $this->retiredBlindIndexKeys;
 
-        $loader->load(static function ($container) use ($blindIndexKey): void {
+        $loader->load(static function ($container) use ($blindIndexKey, $retiredBlindIndexKeys): void {
             $container->loadFromExtension('framework', [
                 'secret' => 'test',
                 'test' => true,
@@ -54,6 +57,7 @@ final class IntegrationKernel extends Kernel
             $container->loadFromExtension('doctrine_encryption', array_filter([
                 'encrypt_key' => 'YBmNcBGfrZoayB+V254wdYa/abvxSUWJsjCtlMc1tRI=',
                 'blind_index_key' => $blindIndexKey,
+                'retired_blind_index_keys' => $retiredBlindIndexKeys,
                 'key_id' => 'integration',
             ], static fn (mixed $value): bool => null !== $value));
         });
@@ -68,7 +72,7 @@ final class IntegrationKernel extends Kernel
         );
         $fingerprint = implode('', array_map(static fn (string $file): string => (string) md5_file($file), $sources));
 
-        return sys_get_temp_dir().'/kyzegs-doctrine-encryption-bundle/cache-'.md5($fingerprint.($this->blindIndexKey ?? 'no-blind-index-key'));
+        return sys_get_temp_dir().'/kyzegs-doctrine-encryption-bundle/cache-'.md5($fingerprint.($this->blindIndexKey ?? 'no-blind-index-key').implode(',', $this->retiredBlindIndexKeys));
     }
 
     public function getLogDir(): string

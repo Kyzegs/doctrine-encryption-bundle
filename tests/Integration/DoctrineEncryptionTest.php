@@ -17,6 +17,8 @@ use Kyzegs\DoctrineEncryptionBundle\Key\StaticKeyProvider;
 use Kyzegs\DoctrineEncryptionBundle\Mapping\EncryptedFieldMetadataProvider;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedContact;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\EncryptedRecord;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\IndexedEmployee;
+use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\IndexedPerson;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\InheritedContact;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\SimpleSecret;
 use Kyzegs\DoctrineEncryptionBundle\Twig\EncryptExtension;
@@ -43,6 +45,8 @@ final class DoctrineEncryptionTest extends KernelTestCase
             $entityManager->getClassMetadata(InheritedContact::class),
             // encrypt:database walks every mapped entity, so every table has to exist.
             $entityManager->getClassMetadata(SimpleSecret::class),
+            $entityManager->getClassMetadata(IndexedPerson::class),
+            $entityManager->getClassMetadata(IndexedEmployee::class),
         ]);
     }
 

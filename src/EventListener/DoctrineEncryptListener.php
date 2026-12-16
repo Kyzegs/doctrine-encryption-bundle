@@ -125,7 +125,7 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
         $blindIndexesUpdated = false;
 
         if ($encrypt && [] !== $blindIndexes) {
-            $blindIndexesUpdated = $this->blindIndexUpdater->update($entity, $blindIndexes, $changeSet);
+            $blindIndexesUpdated = $this->blindIndexUpdater->update($entity, $blindIndexes);
         }
 
         $encryptedFieldsUpdated = false;

@@ -56,6 +56,11 @@ final class Configuration implements ConfigurationInterface
                     ->defaultValue(null)
                     ->info('Required only when an entity maps a blind index. Must differ from "encrypt_key".')
                 ->end()
+                ->arrayNode('retired_blind_index_keys')
+                    ->info('Earlier blind index keys. Lookups still match rows hashed under them; remove one once encrypt:blind-index has run.')
+                    ->scalarPrototype()->cannotBeEmpty()->end()
+                    ->defaultValue([])
+                ->end()
                 ->scalarNode('default_associated_data')->defaultValue(null)->end()
                 ->booleanNode('allow_legacy_cbc')
                     ->defaultFalse()
@@ -132,6 +137,10 @@ final class Configuration implements ConfigurationInterface
 
                     return $config;
                 })
+            ->end()
+            ->validate()
+                ->ifTrue(static fn (array $config): bool => [] !== array_intersect($config['retired_blind_index_keys'], array_filter([$config['encrypt_key'], $config['blind_index_key']])))
+                ->thenInvalid('A retired blind index key must differ from "encrypt_key" and from the current "blind_index_key".')
             ->end()
         ;
     }

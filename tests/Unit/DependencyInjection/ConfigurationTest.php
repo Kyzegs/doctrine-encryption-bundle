@@ -100,6 +100,38 @@ final class ConfigurationTest extends TestCase
         ]);
     }
 
+    public function testRetiredBlindIndexKeysDefaultToNone(): void
+    {
+        $config = $this->process(['encrypt_key' => self::ENCRYPT_KEY, 'blind_index_key' => 'current']);
+
+        self::assertSame([], $config['retired_blind_index_keys']);
+        self::assertSame(['old'], $this->process(['encrypt_key' => self::ENCRYPT_KEY, 'blind_index_key' => 'current', 'retired_blind_index_keys' => ['old']])['retired_blind_index_keys']);
+    }
+
+    public function testRetiredBlindIndexKeyReusingTheEncryptionKeyIsRejected(): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('A retired blind index key must differ');
+
+        $this->process([
+            'encrypt_key' => self::ENCRYPT_KEY,
+            'blind_index_key' => 'current',
+            'retired_blind_index_keys' => ['old', self::ENCRYPT_KEY],
+        ]);
+    }
+
+    public function testRetiredBlindIndexKeyEqualToTheCurrentOneIsRejected(): void
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('A retired blind index key must differ');
+
+        $this->process([
+            'encrypt_key' => self::ENCRYPT_KEY,
+            'blind_index_key' => 'current',
+            'retired_blind_index_keys' => ['current'],
+        ]);
+    }
+
     /**
      * @param array<string, mixed> $config
      *

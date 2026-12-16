@@ -7,6 +7,7 @@ namespace Kyzegs\DoctrineEncryptionBundle\Tests\Integration;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Tools\SchemaTool;
 use Doctrine\Persistence\ManagerRegistry;
+use Kyzegs\DoctrineEncryptionBundle\BlindIndex\BlindIndexQueryHelper;
 use Kyzegs\DoctrineEncryptionBundle\Tests\Integration\Fixture\TypedSecret;
 use Symfony\Bundle\FrameworkBundle\Test\KernelTestCase;
 use Symfony\Component\HttpKernel\KernelInterface;
@@ -60,6 +61,27 @@ final class EncryptedTextTypeTest extends KernelTestCase
         self::assertInstanceOf(TypedSecret::class, $loaded);
         self::assertSame('Typed Secret', $loaded->secret);
         self::assertNull($loaded->optionalSecret);
+    }
+
+    public function testBlindIndexOnATypedColumnIsBuiltAndFindsTheRow(): void
+    {
+        $record = new TypedSecret();
+        $record->secret = 'Typed Searchable';
+        $this->entityManager->persist($record);
+        $this->entityManager->flush();
+        $this->entityManager->clear();
+
+        $subkey = hash_hkdf('sha256', IntegrationKernel::BLIND_INDEX_KEY, 32, 'kyzegs/doctrine-encryption/blind-index/v1/typed_secret');
+        self::assertSame(
+            hash_hmac('sha256', 'typed searchable', $subkey),
+            $this->entityManager->getConnection()->fetchOne('SELECT secret_lookup FROM typed_secret WHERE id = ?', [$record->id]),
+        );
+
+        $helper = self::getContainer()->get(BlindIndexQueryHelper::class);
+        self::assertInstanceOf(BlindIndexQueryHelper::class, $helper);
+        $found = $this->entityManager->getRepository(TypedSecret::class)->findOneBy($helper->criteria(TypedSecret::class, 'secret', 'TYPED searchable'));
+        self::assertInstanceOf(TypedSecret::class, $found);
+        self::assertSame('Typed Searchable', $found->secret);
     }
 
     /**

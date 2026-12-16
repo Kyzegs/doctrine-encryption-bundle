@@ -12,6 +12,7 @@ final readonly class BlindIndexField
         private string $sourceField,
         private \ReflectionProperty $sourceProperty,
         private string $normalizer,
+        private ?string $name = null,
     ) {
     }
 
@@ -38,5 +39,10 @@ final readonly class BlindIndexField
     public function getNormalizer(): string
     {
         return $this->normalizer;
+    }
+
+    public function getName(): ?string
+    {
+        return $this->name;
     }
 }
